@@ -1,0 +1,107 @@
+// Turns matched footage into a list of changes a person can read.
+namespace videodiff.report
+
+@derive(Copy, Eq, Show)
+pub enum What { Removed, Added, Changed }
+
+// Frames counted from 0. `area` is only there for a change to the picture.
+@derive(Copy, Eq, Show)
+pub struct Change {
+    what: What,
+    old_from: u64,
+    old_to: u64,
+    new_from: u64,
+    new_to: u64,
+    slack: u64,
+    area: Option<videodiff.detail.Area>,
+}
+
+// h:mm:ss.mmm, rounded down.
+pub fn time(frame: u64, fps: videodiff.video.Info) -> str {
+    let ms = frame * fps.den * 1000 / fps.num
+    let s = ms / 1000
+    "${s / 3600}:${pad(s / 60 % 60, 2)}:${pad(s % 60, 2)}.${pad(ms % 1000, 3)}"
+}
+
+fn pad(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+    out
+}
+
+pub fn count(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+fn text_line(c: Change, fps: videodiff.video.Info) -> str {
+    let old = "${time(c.old_from, fps)} to ${time(c.old_to, fps)}"
+    let new = "${time(c.new_from, fps)} to ${time(c.new_to, fps)}"
+    let about = if c.slack > 0 { ", give or take ${count(c.slack, "frame")}" } else { "" }
+    match c.what {
+        .Removed => "removed  old $old (${count(c.old_to - c.old_from, "frame")}$about), cut is at ${time(c.new_from, fps)} in new",
+        .Added => "added    new $new (${count(c.new_to - c.new_from, "frame")}$about)",
+        .Changed => {
+            let place = if c.area is .Some(area) { area.describe() } else { "" }
+            "changed  new $new (${count(c.new_to - c.new_from, "frame")}), $place, old $old"
+        }
+    }
+}
+
+pub fn text(changes: Vec<Change>, fps: videodiff.video.Info) -> str {
+    let out = ""
+    for c in changes {
+        out.push(text_line(c, fps))
+        out.push("\n")
+    }
+    out.push(if changes.is_empty() { "no changes found" } else { count(changes.len(), "change") })
+    out.push("\n")
+    out
+}
+
+@derive(std.Json)
+struct JsonArea { left: u64, top: u64, right: u64, bottom: u64, place: str }
+
+@derive(std.Json)
+struct JsonChange {
+    change: str,
+    old_frames: Vec<u64>,
+    new_frames: Vec<u64>,
+    old_time: Vec<str>,
+    new_time: Vec<str>,
+    slack_frames: u64,
+    @std.Json(omit_empty)
+    area_percent: Option<JsonArea>,
+}
+
+@derive(std.Json)
+struct JsonReport { version: u64, fps: str, old_frames: u64, new_frames: u64, changes: Vec<JsonChange> }
+
+pub fn json(changes: Vec<Change>, fps: videodiff.video.Info, old_frames: u64, new_frames: u64) -> str {
+    let list: Vec<JsonChange> = []
+    for c in changes {
+        let area: Option<JsonArea> = .None
+        if c.area is .Some(a) {
+            area = .Some(JsonArea {
+                left: a.left * 100 / videodiff.detail.ACROSS,
+                top: a.top * 100 / videodiff.detail.DOWN,
+                right: (a.right + 1) * 100 / videodiff.detail.ACROSS,
+                bottom: (a.bottom + 1) * 100 / videodiff.detail.DOWN,
+                place: a.describe(),
+            })
+        }
+        list.push(JsonChange {
+            change: match c.what { .Removed => "removed", .Added => "added", .Changed => "changed" },
+            old_frames: [c.old_from, c.old_to],
+            new_frames: [c.new_from, c.new_to],
+            old_time: [time(c.old_from, fps), time(c.old_to, fps)],
+            new_time: [time(c.new_from, fps), time(c.new_to, fps)],
+            slack_frames: c.slack,
+            area_percent: move area,
+        })
+    }
+    let out = std.json.encode(JsonReport {
+        version: 1, fps: "${fps.num}/${fps.den}", old_frames: old_frames, new_frames: new_frames, changes: move list,
+    })
+    out.push("\n")
+    out
+}

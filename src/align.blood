@@ -1,0 +1,342 @@
+// Lines up two videos that share most of their footage, even when frames were cut or added.
+namespace videodiff.align
+
+// Each frame arrives as 96x54 gray pixels and is kept as 24x18 sums of 4x3 pixels. Sums keep more detail than averages.
+pub const WIDTH: u64 = 96
+pub const HEIGHT: u64 = 54
+pub const PIXELS: u64 = 5184
+const TILES: u64 = 432
+// A 4x3 version of the same frame, for searching.
+const COARSE: u64 = 12
+
+// One gray level of difference across the whole frame.
+const LEVEL: u64 = 5184
+// The most one pair of frames can count against a match. Skipping a frame costs half that, so dropping footage and
+// adding it back never beats matching it. JUMP is the price of each cut or insert, whatever its length.
+const FRAME_MAX: u64 = 41472
+const SKIP: i64 = 20736
+const JUMP: i64 = 10368
+// How much better a detour (frames added, then as many removed, or the other way round) must match than going straight on.
+// Heavy compression makes slow motion lag a frame behind, which looks like a small detour.
+const DETOUR: u64 = 165888
+const NEVER: i64 = 1_000_000_000_000_000
+const FAR: u64 = 1_000_000_000_000
+const REMOVED: u32 = 0x8000_0000
+
+pub struct Track { frames: u64, tiles: Vec<u16>, coarse: Vec<u16> }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Same, Removed, Added }
+
+// `len` frames from frame `a` of the old video and `b` of the new one. A removed run has no new frames and an added run no old ones.
+// `slack` is how many frames a cut could move without the match getting noticeably worse.
+@derive(Copy, Eq, Show)
+pub struct Run { kind: Kind, a: u64, b: u64, len: u64, slack: u64 }
+
+pub fn Track.new() -> Track { Track { frames: 0, tiles: [], coarse: [] } }
+
+pub fn Track.push(mut t: Track, px: [u8]) requires px.len() == PIXELS {
+    let coarse: [u32; 12] = [0; 12]
+    for ty in 0..18u64 {
+        for tx in 0..24u64 {
+            let sum: u32 = 0
+            for y in 0..3u64 {
+                let row = (ty * 3 + y) * WIDTH + tx * 4
+                sum = sum + px[row].to_u32() + px[row + 1].to_u32() + px[row + 2].to_u32() + px[row + 3].to_u32()
+            }
+            t.tiles.push(sum.to_u16())
+            let c = ty / 6 * 4 + tx / 6
+            coarse[c] = coarse[c] + sum
+        }
+    }
+    for i in 0..COARSE { t.coarse.push((coarse[i] / 2).to_u16()) }
+    t.frames += 1
+}
+
+@overflow(wrap)
+fn distance(a: [u16], b: [u16]) -> u64 requires a.len() == b.len() {
+    let sum: u32 = 0
+    for i in 0..a.len() {
+        let x = a[i].to_i32()
+        let y = b[i].to_i32()
+        let d = x - y
+        sum = sum + (if d < 0 { -d } else { d }).to_u32()
+    }
+    sum.to_u64()
+}
+
+fn frame_cost(old: Track, new: Track, a: u64, b: u64) -> u64 {
+    let d = distance(old.tiles[a * TILES..(a + 1) * TILES], new.tiles[b * TILES..(b + 1) * TILES])
+    std.num.min(d, FRAME_MAX)
+}
+
+fn window_cost(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
+    let sum: u64 = 0
+    for k in 0..len {
+        if a + k >= old.frames || b + k >= new.frames { sum = sum + FRAME_MAX } else { sum = sum + frame_cost(old, new, a + k, b + k) }
+    }
+    sum
+}
+
+// Every STEP old frames, a stretch of SPAN frames is looked up in the new video.
+const STEP: u64 = 8
+const PROBE: u64 = 4
+const SPAN: u64 = 9
+const KEEP: u64 = 6
+// How many frames either side of where a shift was seen it may be used.
+const REACH: u64 = 120
+
+// Finds where the old frames from `a` best fit in the new video.
+fn best_place(old: Track, new: Track, a: u64) -> u64 {
+    let at: [u64; 6] = [0; 6]
+    let cost: [u64; 6] = [FAR; 6]
+    let last = new.frames - SPAN + 1
+    for b in 0..last {
+        let sum: u64 = 0
+        for k in 0..3u64 {
+            let i = (a + k * PROBE) * COARSE
+            let j = (b + k * PROBE) * COARSE
+            sum = sum + distance(old.coarse[i..i + COARSE], new.coarse[j..j + COARSE])
+            if sum >= cost[KEEP - 1] { break }
+        }
+        if sum >= cost[KEEP - 1] { continue }
+        let p = KEEP - 1
+        while p > 0 && cost[p - 1] > sum {
+            cost[p] = cost[p - 1]
+            at[p] = at[p - 1]
+            p = p - 1
+        }
+        cost[p] = sum
+        at[p] = b
+    }
+    let best = FAR
+    let place: u64 = 0
+    for k in 0..KEEP {
+        if cost[k] == FAR { break }
+        let c = window_cost(old, new, a, at[k], SPAN)
+        if c < best {
+            best = c
+            place = at[k]
+        }
+    }
+    place
+}
+
+// New frame minus old frame, and the old frames it's worth trying for. `base` is where its part of the trail starts.
+@derive(Copy)
+struct Shift { by: i64, low: u64, high: u64, base: u64 }
+
+fn see(mut shifts: Vec<Shift>, by: i64, low: u64, high: u64) {
+    let i: u64 = 0
+    while i < shifts.len() && shifts[i].by < by { i += 1 }
+    if i < shifts.len() && shifts[i].by == by {
+        shifts[i].low = std.num.min(shifts[i].low, low)
+        shifts[i].high = std.num.max(shifts[i].high, high)
+        return
+    }
+    shifts.insert(i, Shift { by: by, low: low, high: high, base: 0 }) ?? ()
+}
+
+// Every shift between the two videos worth trying, smallest first.
+fn find_shifts(old: Track, new: Track) -> Vec<Shift> {
+    let out: Vec<Shift> = []
+    see(mut out, 0, 0, old.frames)
+    see(mut out, new.frames.to_i64() - old.frames.to_i64(), 0, old.frames)
+    let known: i64 = 0
+    let a: u64 = 0
+    while new.frames >= SPAN && a + SPAN <= old.frames {
+        let low = if a > REACH { a - REACH } else { 0 }
+        let high = std.num.min(a + REACH, old.frames)
+        let place = best_place(old, new, a)
+        let by = place.to_i64() - a.to_i64()
+        // A search can land a frame or two off when little moves, so the neighbors get a try as well.
+        for near in by - 2..=by + 2 { see(mut out, near, low, high) }
+        // In a still scene many places fit about equally well, so the last shift stays in the running.
+        let b = a.to_i64() + known
+        if by != known && b >= 0 && b.to_u64() + SPAN <= new.frames {
+            let found = window_cost(old, new, a, place, SPAN)
+            let kept = window_cost(old, new, a, b.to_u64(), SPAN)
+            if kept <= found + found / 4 { see(mut out, known, low, high) } else { known = by }
+        }
+        a += STEP
+    }
+    let base: u64 = 0
+    for s in 0..out.len() {
+        out[s].base = base
+        base = base + out[s].high - out[s].low + 1
+    }
+    out
+}
+
+// The cheapest way through both videos, where a pair of frames costs what it differs by.
+pub fn runs(old: Track, new: Track) -> Vec<Run> {
+    let n = old.frames
+    let m = new.frames
+    let shifts = find_shifts(old, new)
+    let k = shifts.len()
+    let tail = shifts[k - 1]
+    let from: Vec<u32> = Vec.filled(tail.base + tail.high - tail.low + 1, 0u32)
+    let cost: Vec<i64> = Vec.filled(k, NEVER)
+    // For each new frame, the best old frame reached just before it. Taking off the skips already passed makes them comparable.
+    let left: Vec<i64> = Vec.filled(m + 1, NEVER)
+    let left_at: Vec<u32> = Vec.filled(m + 1, 0u32)
+    for i in 0..=n {
+        let here = i.to_i64()
+        let low = NEVER
+        let low_at: u32 = 0
+        for s in 0..k {
+            let shift = shifts[s]
+            if i < shift.low || i > shift.high { continue }
+            let j = here + shift.by
+            if j < 0 || j.to_u64() > m {
+                cost[s] = NEVER
+                continue
+            }
+            let b = j.to_u64()
+            let c = NEVER
+            let why: u32 = 0
+            if i == 0 {
+                if b == 0 { c = 0 }
+            } else if b > 0 && cost[s] < NEVER { c = cost[s] + frame_cost(old, new, i - 1, b - 1).to_i64() }
+            if low < NEVER {
+                let added = low + SKIP * shift.by + JUMP
+                if added < c {
+                    c = added
+                    why = 1 + low_at
+                }
+            }
+            if left[b] < NEVER {
+                let removed = left[b] + SKIP * here + JUMP
+                if removed < c {
+                    c = removed
+                    why = REMOVED | left_at[b]
+                }
+            }
+            cost[s] = c
+            if c == NEVER { continue }
+            from[shift.base + i - shift.low] = why
+            if c - SKIP * shift.by < low {
+                low = c - SKIP * shift.by
+                low_at = s.to_u32()
+            }
+            if c - SKIP * here < left[b] {
+                left[b] = c - SKIP * here
+                left_at[b] = i.to_u32()
+            }
+        }
+    }
+    trace_back(old, new, shifts, from)
+}
+
+fn index_of(shifts: Vec<Shift>, by: i64) -> u64 {
+    let at: u64 = 0
+    for i in 0..shifts.len() { if shifts[i].by == by { at = i } }
+    at
+}
+
+fn trace_back(old: Track, new: Track, shifts: Vec<Shift>, from: Vec<u32>) -> Vec<Run> {
+    let i = old.frames
+    let j = new.frames
+    let s = index_of(shifts, j.to_i64() - i.to_i64())
+    let back: Vec<Run> = []
+    while i > 0 || j > 0 {
+        let why = from[shifts[s].base + i - shifts[s].low]
+        if why == 0 {
+            i -= 1
+            j -= 1
+            let more = back.len() > 0 && back[back.len() - 1].kind == .Same
+            if more {
+                let last = back.len() - 1
+                back[last].a = i
+                back[last].b = j
+                back[last].len += 1
+            } else { back.push(Run { kind: .Same, a: i, b: j, len: 1, slack: 0 }) }
+        } else if why & REMOVED != 0 {
+            let start = (why & 0x7fff_ffff).to_u64()
+            back.push(Run { kind: .Removed, a: start, b: j, len: i - start, slack: slack(old, new, start, i, j, j) })
+            i = start
+            s = index_of(shifts, j.to_i64() - i.to_i64())
+        } else {
+            s = (why - 1).to_u64()
+            let start = (i.to_i64() + shifts[s].by).to_u64()
+            back.push(Run { kind: .Added, a: i, b: start, len: j - start, slack: slack(old, new, i, i, start, j) })
+            j = start
+        }
+    }
+    let ordered: Vec<Run> = []
+    let at = back.len()
+    while at > 0 {
+        at -= 1
+        ordered.push(back[at])
+    }
+    straighten(old, new, ordered)
+}
+
+fn total(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
+    let sum: u64 = 0
+    for k in 0..len { sum = sum + frame_cost(old, new, a + k, b + k) }
+    sum
+}
+
+fn opposite(x: Run, y: Run) -> bool { x.kind != .Same && y.kind != .Same && x.kind != y.kind }
+
+// Takes out detours that the match doesn't clearly support.
+fn straighten(old: Track, new: Track, runs: Vec<Run>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for next in runs {
+        out.push(next)
+        let n = out.len()
+        if n < 3 || out[n - 2].kind != .Same || !opposite(out[n - 3], out[n - 1]) { continue }
+        let first = out[n - 3]
+        let mid = out[n - 2]
+        let last = out[n - 1]
+        // The shorter jump goes, and the longer one shrinks by as much. Between them the footage lines up as it did outside.
+        let short = std.num.min(first.len, last.len)
+        let drop_first = first.len == short
+        let a = if drop_first { first.a } else if first.kind == .Removed { mid.a - short } else { mid.a }
+        let b = if drop_first { first.b } else if first.kind == .Added { mid.b - short } else { mid.b }
+        let straight = total(old, new, a, b, std.num.min(mid.len + short, std.num.min(old.frames - a, new.frames - b)))
+        let detour = total(old, new, mid.a, mid.b, mid.len)
+        if straight >= detour + DETOUR + short * FRAME_MAX { continue }
+        out.truncate(n - 3)
+        if !drop_first { out.push(Run { len: first.len - short, ..first }) }
+        let len = mid.len + short
+        let joined = drop_first && out.len() > 0 && out[out.len() - 1].kind == .Same
+        if joined {
+            let p = out.len() - 1
+            out[p].len += len
+        } else { out.push(Run { kind: .Same, a: a, b: b, len: len, slack: 0 }) }
+        if drop_first && last.len > short {
+            let rest = last.len - short
+            out.push(Run { kind: last.kind, a: a + len, b: b + len, len: rest, slack: last.slack })
+        }
+    }
+    joined_up(out)
+}
+
+// Joins neighbors that taking out a detour left side by side.
+fn joined_up(runs: Vec<Run>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for r in runs {
+        let n = out.len()
+        if n > 0 && out[n - 1].kind == .Same && r.kind == .Same { out[n - 1].len += r.len } else { out.push(r) }
+    }
+    out
+}
+
+// Footage before the jump lines up at (a0, b0) and footage after it at (a1, b1).
+fn slack(old: Track, new: Track, a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let near = LEVEL / 4
+    let later: u64 = 0
+    while later < 240 && a1 + later < old.frames && b1 + later < new.frames {
+        if frame_cost(old, new, a0 + later, b0 + later) > frame_cost(old, new, a1 + later, b1 + later) + near { break }
+        later += 1
+    }
+    let sooner: u64 = 0
+    while sooner < 240 && sooner < a0 && sooner < b0 {
+        let back = sooner + 1
+        if frame_cost(old, new, a1 - back, b1 - back) > frame_cost(old, new, a0 - back, b0 - back) + near { break }
+        sooner += 1
+    }
+    std.num.max(later, sooner)
+}

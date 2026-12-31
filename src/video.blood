@@ -1,0 +1,82 @@
+// Reads a video's frames through ffmpeg, which runs as a separate program.
+namespace videodiff.video
+
+@derive(Copy, Eq, Show)
+pub struct Info { num: u64, den: u64 }
+
+pub enum Problem { NoTool { name: str }, NoVideo { path: str }, Failed { path: str } }
+
+// "file:" stops ffmpeg reading a name as an option or a web address, and the whitelist stops a playlist opening one.
+fn source(path: str) -> str { "file:$path" }
+
+fn rate(text: str) -> Option<Info> {
+    let parts = text.trim().split("/")
+    if parts.len() != 2 { return .None }
+    let num = std.num.parse_u64(parts[0]) ?? 0
+    let den = std.num.parse_u64(parts[1]) ?? 0
+    if num == 0 || den == 0 || num > 240 * den || num > 1_000_000_000 { return .None }
+    .Some(Info { num: num, den: den })
+}
+
+pub fn probe(path: str) -> Info needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file", "-select_streams", "V:0",
+        "-show_entries", "stream=r_frame_rate,avg_frame_rate", "-of", "default=nw=1:nk=1", source(path),
+    ]
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { fail Problem.NoTool { name: "ffprobe" } } }
+    if out.status != .Code(0) { fail Problem.Failed { path: path.clone() } }
+    for line in out.stdout.lines() { if rate(line) is .Some(info) { return Info { num: info.num, den: info.den } } }
+    fail Problem.NoVideo { path: path.clone() }
+}
+
+// Frames of one size, in order. `buf` holds whole and partial frames that ffmpeg has written and nobody has read.
+pub struct Frames { child: std.sys.IoChild, path: str, size: u64, buf: std.bytes.Bytes, at: u64, done: bool }
+
+pub fn open(path: str, info: Info, width: u64, height: u64, format: str, size: u64) -> Frames needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", source(path), "-map", "0:V:0",
+        "-vf", "fps=${info.num}/${info.den},scale=$width:$height:flags=bicubic,format=$format", "-f", "rawvideo", "-",
+    ]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }) catch { std.sys.IoError { .. } => { fail Problem.NoTool { name: "ffmpeg" } } }
+    Frames { child: move child, path: path.clone(), size: size, buf: std.bytes.Bytes.new(), at: 0, done: false }
+}
+
+// Reads until the next frame is complete. False means the video ended.
+pub fn Frames.ready(mut f: Frames) -> bool fails { Problem } {
+    while f.buf.len() - f.at < f.size {
+        if f.done { return false }
+        if f.at > 0 {
+            let rest = f.buf.view_of()[f.at..f.buf.len()].to_vec()
+            f.buf.clear()
+            f.buf.push_bytes(rest)
+            f.at = 0
+        }
+        let got = f.child.read_stdout_some(mut f.buf) catch { std.sys.IoError { .. } => { fail Problem.Failed { path: f.path.clone() } } }
+        if got == 0 { f.done = true }
+    }
+    true
+}
+
+// The frame that `ready` found. `next` moves past it.
+pub fn Frames.frame(f: Frames) -> [u8] { f.buf.view_of()[f.at..f.at + f.size] }
+
+pub fn Frames.next(mut f: Frames) { f.at += f.size }
+
+// Checks that ffmpeg reached the end of the video without an error.
+pub fn Frames.finish(mut f: Frames) fails { Problem } {
+    while f.ready()? { f.next() }
+    let exit = f.child.wait_within(60_000_000_000) catch { std.sys.IoError { .. } => { fail Problem.Failed { path: f.path.clone() } } }
+    if exit is .Some(.Code(0)) { return }
+    fail Problem.Failed { path: f.path.clone() }
+}
+
+// Stops ffmpeg if it's still running and lets go of it.
+pub fn Frames.stop(move f: Frames) needs { std.sys.Process } {
+    let Frames { child, .. } = move f
+    std.sys.IoChild.abort(move child)
+}

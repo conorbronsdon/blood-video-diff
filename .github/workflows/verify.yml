@@ -1,0 +1,38 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Clang 18 and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 ffmpeg
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Install Blood and its matching std-store
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o blood.tgz
+          echo '6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  blood.tgz' | sha256sum --check -
+          mkdir blood-bin
+          tar -xzf blood.tgz -C blood-bin
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Run native and integration tests
+        run: |
+          clang --version
+          python3 --version
+          bash verify.sh

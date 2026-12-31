@@ -1,0 +1,5 @@
+Package {
+    name: "videodiff"
+    version: "0.1.0"
+    entry: "videodiff.main"
+}

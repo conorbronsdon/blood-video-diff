@@ -1,0 +1,100 @@
+// Finds where in the picture two matching frames differ.
+namespace videodiff.detail
+
+// Frames arrive as 320x180 yuv420p: brightness first, then two color planes at half size.
+pub const WIDTH: u64 = 320
+pub const HEIGHT: u64 = 180
+pub const BYTES: u64 = 86400
+// The picture is compared in 32x18 squares, each 60 pixels wide in a 1080p video.
+pub const ACROSS: u64 = 32
+pub const DOWN: u64 = 18
+
+// Average difference, out of 255, that counts as a change in one square, and in the picture as a whole.
+// Compressing a video again moves squares by a few levels, so smaller changes can't be told from noise.
+const SQUARE: u32 = 12
+const PICTURE: u32 = 6
+
+// Squares left to right and top to bottom, last ones included.
+@derive(Copy, Eq, Show)
+pub struct Area { left: u64, top: u64, right: u64, bottom: u64 }
+
+pub fn Area.join(a: Area, b: Area) -> Area {
+    Area {
+        left: std.num.min(a.left, b.left),
+        top: std.num.min(a.top, b.top),
+        right: std.num.max(a.right, b.right),
+        bottom: std.num.max(a.bottom, b.bottom),
+    }
+}
+
+pub fn Area.whole() -> Area { Area { left: 0, top: 0, right: ACROSS - 1, bottom: DOWN - 1 } }
+
+pub fn Area.describe(a: Area) -> str {
+    let wide = a.right - a.left + 1
+    let tall = a.bottom - a.top + 1
+    if wide * 10 >= ACROSS * 7 && tall * 10 >= DOWN * 7 { return "whole picture" }
+    let x = (a.left + a.right + 1) * 3 / (2 * ACROSS)
+    let y = (a.top + a.bottom + 1) * 3 / (2 * DOWN)
+    let across = if wide * 10 >= ACROSS * 7 { "" } else if x == 0 { "left" } else if x == 1 { "center" } else { "right" }
+    let down = if tall * 10 >= DOWN * 7 { "" } else if y == 0 { "top" } else if y == 1 { "middle" } else { "bottom" }
+    if down.is_empty() { return across }
+    if across.is_empty() { return down }
+    if y == 1 && x == 1 { return "center" }
+    "$down $across"
+}
+
+@overflow(wrap)
+fn row_distance(a: [u8], b: [u8]) -> u32 requires a.len() == b.len() {
+    let sum: u32 = 0
+    for i in 0..a.len() {
+        let d = a[i].to_i32() - b[i].to_i32()
+        sum = sum + (if d < 0 { -d } else { d }).to_u32()
+    }
+    sum
+}
+
+// One color square's average difference in the plane that starts at `base`.
+fn color(old: [u8], new: [u8], base: u64, x: u64, y: u64) -> u32 {
+    let sum: u32 = 0
+    for row in y * 5..(y + 1) * 5 {
+        let at = base + row * (WIDTH / 2) + x * 5
+        sum = sum + row_distance(old[at..at + 5], new[at..at + 5])
+    }
+    sum / 25
+}
+
+@overflow(wrap)
+fn four(p: [u8], at: u64) -> i32 {
+    p[at].to_i32() + p[at + 1].to_i32() + p[at + WIDTH].to_i32() + p[at + WIDTH + 1].to_i32()
+}
+
+// One brightness square's average difference. It compares 2x2 pixels at a time, because resizing a video changes how sharp edges are.
+fn light(old: [u8], new: [u8], x: u64, y: u64) -> u32 {
+    let sum: u32 = 0
+    for row in 0..5u64 {
+        for col in 0..5u64 {
+            let at = (y * 10 + row * 2) * WIDTH + x * 10 + col * 2
+            let d = four(old, at) - four(new, at)
+            sum = sum + (if d < 0 { -d } else { d }).to_u32()
+        }
+    }
+    sum / 100
+}
+
+pub fn compare(old: [u8], new: [u8]) -> Option<Area> requires old.len() == BYTES && new.len() == BYTES {
+    let found: Option<Area> = .None
+    let total: u32 = 0
+    for y in 0..DOWN {
+        for x in 0..ACROSS {
+            let y_diff = light(old, new, x, y)
+            let u = color(old, new, 57600, x, y)
+            let v = color(old, new, 72000, x, y)
+            total = total + y_diff
+            if y_diff < SQUARE && u < SQUARE && v < SQUARE { continue }
+            let here = Area { left: x, top: y, right: x, bottom: y }
+            found = .Some(if found is .Some(area) { area.join(here) } else { here })
+        }
+    }
+    if total / (ACROSS * DOWN).to_u32() >= PICTURE { return .Some(Area.whole()) }
+    found
+}

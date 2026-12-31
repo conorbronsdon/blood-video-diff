@@ -1,0 +1,136 @@
+namespace videodiff.tests
+
+// A frame of blocks whose brightness depends on `seed`, so different seeds look different.
+fn frame(seed: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..videodiff.align.HEIGHT {
+        for x in 0..videodiff.align.WIDTH { px.push(((seed * 31 + (x / 8) * 57 + (y / 6) * 101 + seed * (x / 8) * 13) % 256).to_u8()) }
+    }
+    px
+}
+
+fn track(seeds: Vec<u64>) -> videodiff.align.Track {
+    let t = videodiff.align.Track.new()
+    for s in seeds { t.push(frame(s)) }
+    t
+}
+
+fn show(old: Vec<u64>, new: Vec<u64>) -> str {
+    let out = ""
+    for r in videodiff.align.runs(track(old), track(new)) {
+        let word = match r.kind { .Same => "same", .Removed => "removed", .Added => "added" }
+        out.push("$word ${r.a} ${r.b} ${r.len};")
+    }
+    out
+}
+
+fn upto(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n { v.push(i) }
+    v
+}
+
+fn without(n: u64, first: u64, last: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n { if i < first || i > last { v.push(i) } }
+    v
+}
+
+test "the same video lines up all the way" { assert show(upto(100), upto(100)) == "same 0 0 100;" }
+
+test "a cut is found to the frame" {
+    assert show(upto(120), without(120, 50, 59)) == "same 0 0 50;removed 50 50 10;same 60 50 60;"
+}
+
+test "one missing frame is found" {
+    assert show(upto(120), without(120, 50, 50)) == "same 0 0 50;removed 50 50 1;same 51 50 69;"
+}
+
+test "footage added back is found" {
+    assert show(without(120, 50, 59), upto(120)) == "same 0 0 50;added 50 50 10;same 50 60 60;"
+}
+
+test "cuts at the start and the end are found" {
+    assert show(upto(120), without(120, 0, 9)) == "removed 0 0 10;same 10 0 110;"
+    assert show(upto(120), without(120, 110, 119)) == "same 0 0 110;removed 110 110 10;"
+}
+
+test "a cut and an insert of the same length don't cancel out" {
+    let new = without(200, 40, 49)
+    for i in 0..10u64 { new.push(500 + i) }
+    assert show(upto(200), new) == "same 0 0 40;removed 40 40 10;same 50 40 150;added 200 190 10;"
+}
+
+test "very short videos work" {
+    assert show([1], [1]) == "same 0 0 1;"
+    assert show([1, 2, 3], [1, 2]) == "same 0 0 2;removed 2 2 1;"
+}
+
+fn picture() -> Vec<u8> { Vec.filled(videodiff.detail.BYTES, 100u8) }
+
+fn paint(mut px: Vec<u8>, x0: u64, y0: u64, x1: u64, y1: u64, level: u8) {
+    for y in y0..y1 { for x in x0..x1 { px[y * videodiff.detail.WIDTH + x] = level } }
+}
+
+test "a small change is placed" {
+    let px = picture()
+    paint(mut px, 20, 150, 60, 160, 180)
+    let .Some(area) = videodiff.detail.compare(picture(), px) else {
+        assert false
+        return
+    }
+    assert area == videodiff.detail.Area { left: 2, top: 15, right: 5, bottom: 15 }
+    assert area.describe() == "bottom left"
+}
+
+test "a change of color alone is found" {
+    let px = picture()
+    for y in 40..50u64 { for x in 70..90u64 { px[57600 + y * 160 + x] = 160 } }
+    let .Some(area) = videodiff.detail.compare(picture(), px) else {
+        assert false
+        return
+    }
+    assert area.describe() == "center"
+}
+
+test "compression noise is ignored" {
+    let px = picture()
+    for i in 0..px.len() { px[i] = if i % 2 == 0 { 97 } else { 103 } }
+    assert videodiff.detail.compare(picture(), px).is_none()
+}
+
+test "a slightly brighter picture is a change" {
+    let px: Vec<u8> = Vec.filled(videodiff.detail.BYTES, 107u8)
+    let .Some(area) = videodiff.detail.compare(picture(), px) else {
+        assert false
+        return
+    }
+    assert area.describe() == "whole picture"
+}
+
+test "times" {
+    let ntsc = videodiff.video.Info { num: 24000, den: 1001 }
+    assert videodiff.report.time(0, ntsc) == "0:00:00.000"
+    assert videodiff.report.time(24000, ntsc) == "0:16:41.000"
+    assert videodiff.report.time(90000, videodiff.video.Info { num: 24, den: 1 }) == "1:02:30.000"
+}
+
+// The runs must cover both videos from start to end with no gaps, whatever the edits were.
+test "runs always join up" {
+    for seed in 1..40u64 {
+        let new: Vec<u64> = []
+        for i in 0..150u64 {
+            let roll = (i * 7919 + seed * 104729) % 97
+            if roll >= 6 { new.push(i) }
+            if roll > 92 { new.push(1000 + i) }
+        }
+        let a: u64 = 0
+        let b: u64 = 0
+        for r in videodiff.align.runs(track(upto(150)), track(new)) {
+            assert r.a == a && r.b == b && r.len > 0
+            if r.kind != .Added { a += r.len }
+            if r.kind != .Removed { b += r.len }
+        }
+        assert a == 150 && b == new.len()
+    }
+}

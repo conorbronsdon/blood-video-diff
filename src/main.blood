@@ -1,0 +1,142 @@
+// Compares two versions of a video and lists what changed.
+namespace videodiff
+
+const USAGE: str = """
+usage: video-diff [--json] OLD NEW
+
+Lists the footage that was removed, added or changed between two versions of a video.
+It compares pictures only, not sound. ffmpeg and ffprobe must be installed.
+
+  --json   print one JSON object instead of text
+
+exit status: 0 no changes found, 1 changes found, 2 something went wrong
+"""
+
+fn load(old_path: str, new_path: str, fps: video.Info, mut old: align.Track, mut new: align.Track) needs { std.sys.Process } fails { video.Problem } {
+    let a = video.open(old_path, fps, align.WIDTH, align.HEIGHT, "gray", align.PIXELS)?
+    defer video.Frames.stop(move a)
+    let b = video.open(new_path, fps, align.WIDTH, align.HEIGHT, "gray", align.PIXELS)?
+    defer video.Frames.stop(move b)
+    // Taking turns keeps both copies of ffmpeg busy.
+    let more = true
+    while more {
+        more = false
+        if a.ready()? {
+            old.push(a.frame())
+            a.next()
+            more = true
+        }
+        if b.ready()? {
+            new.push(b.frame())
+            b.next()
+            more = true
+        }
+    }
+    a.finish()?
+    b.finish()?
+    if old.frames == 0 { fail video.Problem.NoVideo { path: old_path.clone() } }
+    if new.frames == 0 { fail video.Problem.NoVideo { path: new_path.clone() } }
+}
+
+fn skip(mut f: video.Frames, n: u64) fails { video.Problem } {
+    for _ in 0..n { if f.ready()? { f.next() } }
+}
+
+fn find_changes(old_path: str, new_path: str, fps: video.Info, runs: Vec<align.Run>) -> Vec<report.Change> needs { std.sys.Process } fails { video.Problem } {
+    let a = video.open(old_path, fps, detail.WIDTH, detail.HEIGHT, "yuv420p", detail.BYTES)?
+    defer video.Frames.stop(move a)
+    let b = video.open(new_path, fps, detail.WIDTH, detail.HEIGHT, "yuv420p", detail.BYTES)?
+    defer video.Frames.stop(move b)
+    // Changes less than a quarter of a second apart are reported as one.
+    let gap = fps.num / fps.den / 4
+    let out: Vec<report.Change> = []
+    for r in runs {
+        if r.kind != .Same {
+            let removed = r.kind == .Removed
+            out.push(report.Change {
+                what: if removed { .Removed } else { .Added },
+                old_from: r.a,
+                old_to: if removed { r.a + r.len } else { r.a },
+                new_from: r.b,
+                new_to: if removed { r.b } else { r.b + r.len },
+                slack: r.slack,
+                area: .None,
+            })
+            if removed { skip(mut a, r.len)? } else { skip(mut b, r.len)? }
+            continue
+        }
+        let open: Option<report.Change> = .None
+        for i in 0..r.len {
+            if !a.ready()? || !b.ready()? { break }
+            if detail.compare(a.frame(), b.frame()) is .Some(area) {
+                let now = report.Change {
+                    what: .Changed, old_from: r.a + i, old_to: r.a + i + 1, new_from: r.b + i, new_to: r.b + i + 1, slack: 0, area: .Some(area),
+                }
+                if open is .Some(was) {
+                    if now.old_from - was.old_to <= gap {
+                        now.old_from = was.old_from
+                        now.new_from = was.new_from
+                        if was.area is .Some(before) { now.area = .Some(before.join(area)) }
+                    } else { out.push(was) }
+                }
+                open = .Some(now)
+            }
+            a.next()
+            b.next()
+        }
+        if open is .Some(last) { out.push(last) }
+    }
+    a.finish()?
+    b.finish()?
+    out
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { video.Problem, std.sys.IoError } {
+    let json = false
+    let paths: Vec<str> = []
+    let plain = false
+    for arg in args {
+        if plain || !arg.starts_with("-") { paths.push(arg.clone()) }
+        else if arg == "--" { plain = true }
+        else if arg == "--json" { json = true }
+        else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("video-diff: unknown option $arg")
+            return 2
+        }
+    }
+    if paths.len() != 2 {
+        std.sys.Stdio.eprintln(USAGE.trim())
+        return 2
+    }
+    let fps = video.probe(paths[0])?
+    let other = video.probe(paths[1])?
+    if fps.num * other.den != other.num * fps.den {
+        std.sys.Stdio.eprintln("note: the frame rates differ (${fps.num}/${fps.den} and ${other.num}/${other.den}). Comparing both at the old one.")
+    }
+    let old = align.Track.new()
+    let new = align.Track.new()
+    load(paths[0], paths[1], fps, mut old, mut new)?
+    let changes = find_changes(paths[0], paths[1], fps, align.runs(old, new))?
+    std.sys.Stdio.write_out(if json { report.json(changes, fps, old.frames, new.frames) } else { report.text(changes, fps) })?
+    if changes.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let code = run(std.os.args()) catch {
+            video.Problem.NoTool { name } => complain("can't run $name. Install ffmpeg and try again")
+            video.Problem.NoVideo { path } => complain("found no video in $path")
+            video.Problem.Failed { path } => complain("ffmpeg couldn't read $path")
+            std.sys.IoError { .. } => complain("couldn't print the result")
+        }
+        std.sys.Process.exit(code)
+    }
+}
+
+fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("video-diff: $what")
+    2
+}
