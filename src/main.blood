@@ -12,7 +12,7 @@ It compares pictures only, not sound. ffmpeg and ffprobe must be installed.
 exit status: 0 no changes found, 1 changes found, 2 something went wrong
 """
 
-fn load(old_path: str, new_path: str, fps: video.Info, mut old: align.Track, mut new: align.Track) needs { std.sys.Process } fails { video.Problem } {
+fn load(old_path: str, new_path: str, fps: video.Info, mut old: align.Track, mut new: align.Track) -> Vec<str> needs { std.sys.Process } fails { video.Problem } {
     let a = video.open(old_path, fps, align.WIDTH, align.HEIGHT, "gray", align.PIXELS)?
     defer video.Frames.stop(move a)
     let b = video.open(new_path, fps, align.WIDTH, align.HEIGHT, "gray", align.PIXELS)?
@@ -32,10 +32,12 @@ fn load(old_path: str, new_path: str, fps: video.Info, mut old: align.Track, mut
             more = true
         }
     }
-    a.finish()?
-    b.finish()?
+    let damage: Vec<str> = []
+    if a.finish()? is .Some(said) { damage.push("$old_path may be damaged, so this can be wrong. ffmpeg said: $said") }
+    if b.finish()? is .Some(said) { damage.push("$new_path may be damaged, so this can be wrong. ffmpeg said: $said") }
     if old.frames == 0 { fail video.Problem.NoVideo { path: old_path.clone() } }
     if new.frames == 0 { fail video.Problem.NoVideo { path: new_path.clone() } }
+    damage
 }
 
 fn skip(mut f: video.Frames, n: u64) fails { video.Problem } {
@@ -86,8 +88,9 @@ fn find_changes(old_path: str, new_path: str, fps: video.Info, runs: Vec<align.R
         }
         if open is .Some(last) { out.push(last) }
     }
-    a.finish()?
-    b.finish()?
+    // Any damage was already noted on the first read.
+    let _ = a.finish()?
+    let _ = b.finish()?
     out
 }
 
@@ -111,16 +114,19 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { vi
         std.sys.Stdio.eprintln(USAGE.trim())
         return 2
     }
-    let fps = video.probe(paths[0])?
-    let other = video.probe(paths[1])?
-    if fps.num * other.den != other.num * fps.den {
-        std.sys.Stdio.eprintln("note: the frame rates differ (${fps.num}/${fps.den} and ${other.num}/${other.den}). Comparing both at the old one.")
+    let a = video.probe(paths[0])?
+    let b = video.probe(paths[1])?
+    let fps = a.shared(b)
+    if a.num * b.den != b.num * a.den {
+        std.sys.Stdio.eprintln("note: the frame rates differ (${a.num}/${a.den} and ${b.num}/${b.den}). Comparing both at ${fps.num}/${fps.den}, which can flag a few extra changes.")
     }
     let old = align.Track.new()
     let new = align.Track.new()
-    load(paths[0], paths[1], fps, mut old, mut new)?
+    let damage = load(paths[0], paths[1], fps, mut old, mut new)?
     let changes = find_changes(paths[0], paths[1], fps, align.runs(old, new))?
     std.sys.Stdio.write_out(if json { report.json(changes, fps, old.frames, new.frames) } else { report.text(changes, fps) })?
+    for line in damage { std.sys.Stdio.eprintln("video-diff: $line") }
+    if !damage.is_empty() { return 2 }
     if changes.is_empty() { 0 } else { 1 }
 }
 

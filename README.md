@@ -27,13 +27,14 @@ It runs on your computer and sends nothing anywhere.
 
 ## Use it in a script
 
-`--json` prints one JSON object with frame numbers, times and the changed area as percentages of the picture. Frames count from 0, and each range includes its first frame but not its last. The exit status is 0 for no changes found, 1 for changes and 2 for an error.
+`--json` prints one JSON object with frame numbers, times and the changed area as percentages of the picture. Frames count from 0, and each range includes its first frame but not its last. The exit status is 0 for no changes found, 1 for changes and 2 for an error. If FFmpeg says a file is damaged, you still get the list, with a warning and exit status 2.
 
 ## What it can miss
 
 - **Sound.** It compares pictures only.
 - **Small or faint changes.** It looks at a 320x180 copy of each frame, so a fixed typo in small text can go unnoticed. Use it to decide what to rewatch, not as proof that nothing changed.
 - **Exact cut points in still shots.** When neighboring frames look alike, the report says how far off a cut could be, such as "give or take 16 frames". A cut of a few frames can be missed there.
+- **Different frame rates.** Both videos are compared at the slower rate, which can flag a few extra changes.
 - **Moved footage.** It shows up as one removal and one addition.
 
 ## How well it works

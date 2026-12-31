@@ -9,25 +9,52 @@ pub enum Problem { NoTool { name: str }, NoVideo { path: str }, Failed { path: s
 // "file:" stops ffmpeg reading a name as an option or a web address, and the whitelist stops a playlist opening one.
 fn source(path: str) -> str { "file:$path" }
 
+const STANDARD: [Info; 8] = [
+    Info { num: 24000, den: 1001 }, Info { num: 24, den: 1 }, Info { num: 25, den: 1 }, Info { num: 30000, den: 1001 },
+    Info { num: 30, den: 1 }, Info { num: 50, den: 1 }, Info { num: 60000, den: 1001 }, Info { num: 60, den: 1 },
+]
+const FASTEST: u64 = 240
+
+fn Info.standard(a: Info) -> bool {
+    for s in STANDARD { if s.num * a.den == a.num * s.den { return true } }
+    false
+}
+
+// The rate to compare two videos at. Phones and screen recorders drift a little around a standard rate, so between two
+// close rates the standard one wins. Otherwise it's the slower one, because a slower copy has lost frames for good.
+pub fn Info.shared(a: Info, b: Info) -> Info {
+    let x = a.num * b.den
+    let y = b.num * a.den
+    let apart = if x > y { x - y } else { y - x }
+    if apart <= x / 200 && a.standard() != b.standard() { return if a.standard() { a } else { b } }
+    if x <= y { a } else { b }
+}
+
 fn rate(text: str) -> Option<Info> {
     let parts = text.trim().split("/")
     if parts.len() != 2 { return .None }
     let num = std.num.parse_u64(parts[0]) ?? 0
     let den = std.num.parse_u64(parts[1]) ?? 0
-    if num == 0 || den == 0 || num > 240 * den || num > 1_000_000_000 { return .None }
-    .Some(Info { num: num, den: den })
+    if num == 0 || den == 0 || num > 1_000_000_000 || den > 1_000_000_000 { return .None }
+    .Some(if num > FASTEST * den { Info { num: FASTEST, den: 1 } } else { Info { num: num, den: den } })
 }
 
 pub fn probe(path: str) -> Info needs { std.sys.Process } fails { Problem } {
     let cmd = std.sys.command("ffprobe")
     cmd.args = [
         "-v", "error", "-protocol_whitelist", "file", "-select_streams", "V:0",
-        "-show_entries", "stream=r_frame_rate,avg_frame_rate", "-of", "default=nw=1:nk=1", source(path),
+        "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "default=nw=1", source(path),
     ]
     cmd.stderr = .Inherit
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { fail Problem.NoTool { name: "ffprobe" } } }
     if out.status != .Code(0) { fail Problem.Failed { path: path.clone() } }
-    for line in out.stdout.lines() { if rate(line) is .Some(info) { return Info { num: info.num, den: info.den } } }
+    // The average comes first: some files give the finest time step as the other one.
+    for name in ["avg_frame_rate=", "r_frame_rate="] {
+        for line in out.stdout.lines() {
+            if !line.starts_with(name) { continue }
+            if rate(line[name.len()..line.len()]) is .Some(info) { return info }
+        }
+    }
     fail Problem.NoVideo { path: path.clone() }
 }
 
@@ -38,10 +65,11 @@ pub fn open(path: str, info: Info, width: u64, height: u64, format: str, size: u
     let cmd = std.sys.command("ffmpeg")
     cmd.args = [
         "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", source(path), "-map", "0:V:0",
-        "-vf", "fps=${info.num}/${info.den},scale=$width:$height:flags=bicubic,format=$format", "-f", "rawvideo", "-",
+        "-vf", "fps=${info.num}/${info.den},scale=$width:$height:flags=bicubic,format=$format", // Without this ffmpeg repeats the first frame when the sound starts before the picture.
+        "-fps_mode", "passthrough", "-f", "rawvideo", "-",
     ]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
     }) catch { std.sys.IoError { .. } => { fail Problem.NoTool { name: "ffmpeg" } } }
     Frames { child: move child, path: path.clone(), size: size, buf: std.bytes.Bytes.new(), at: 0, done: false }
 }
@@ -67,11 +95,16 @@ pub fn Frames.frame(f: Frames) -> [u8] { f.buf.view_of()[f.at..f.at + f.size] }
 
 pub fn Frames.next(mut f: Frames) { f.at += f.size }
 
-// Checks that ffmpeg reached the end of the video without an error.
-pub fn Frames.finish(mut f: Frames) fails { Problem } {
+// Checks that ffmpeg reached the end of the video. Returns the first thing it complained about, which usually means a damaged file.
+pub fn Frames.finish(mut f: Frames) -> Option<str> fails { Problem } {
     while f.ready()? { f.next() }
     let exit = f.child.wait_within(60_000_000_000) catch { std.sys.IoError { .. } => { fail Problem.Failed { path: f.path.clone() } } }
-    if exit is .Some(.Code(0)) { return }
+    let said = std.bytes.Bytes.new()
+    while (f.child.read_stderr_some(mut said) ?? 0) > 0 {}
+    if exit is .Some(.Code(0)) {
+        for line in std.bytes.Bytes.into_str_lossy(move said).lines() { if !line.trim().is_empty() { return .Some(line.trim()) } }
+        return .None
+    }
     fail Problem.Failed { path: f.path.clone() }
 }
 

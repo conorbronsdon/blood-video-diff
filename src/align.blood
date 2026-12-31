@@ -83,6 +83,7 @@ const STEP: u64 = 8
 const PROBE: u64 = 4
 const SPAN: u64 = 9
 const KEEP: u64 = 6
+const SHORT: u64 = 5000
 // How many frames either side of where a shift was seen it may be used.
 const REACH: u64 = 120
 
@@ -142,6 +143,14 @@ fn find_shifts(old: Track, new: Track) -> Vec<Shift> {
     let out: Vec<Shift> = []
     see(mut out, 0, 0, old.frames)
     see(mut out, new.frames.to_i64() - old.frames.to_i64(), 0, old.frames)
+    // Clips this short can't be searched for in pieces, so every place they could go is tried.
+    if (old.frames < SPAN || new.frames < SPAN) && old.frames + new.frames <= SHORT {
+        for b in 0..old.frames + new.frames + 1 {
+            let by = b.to_i64() - old.frames.to_i64()
+            let low = if by < 0 { (-by).to_u64() } else { 0 }
+            see(mut out, by, low, std.num.min(old.frames, (new.frames.to_i64() - by).to_u64()))
+        }
+    }
     let known: i64 = 0
     let a: u64 = 0
     while new.frames >= SPAN && a + SPAN <= old.frames {
@@ -328,12 +337,12 @@ fn joined_up(runs: Vec<Run>) -> Vec<Run> {
 fn slack(old: Track, new: Track, a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
     let near = LEVEL / 4
     let later: u64 = 0
-    while later < 240 && a1 + later < old.frames && b1 + later < new.frames {
+    while a1 + later < old.frames && b1 + later < new.frames {
         if frame_cost(old, new, a0 + later, b0 + later) > frame_cost(old, new, a1 + later, b1 + later) + near { break }
         later += 1
     }
     let sooner: u64 = 0
-    while sooner < 240 && sooner < a0 && sooner < b0 {
+    while sooner < a0 && sooner < b0 {
         let back = sooner + 1
         if frame_cost(old, new, a1 - back, b1 - back) > frame_cost(old, new, a0 - back, b0 - back) + near { break }
         sooner += 1

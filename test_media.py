@@ -65,6 +65,25 @@ class Media(unittest.TestCase):
         new = self.make("fast.mp4", "fps=30")
         self.assertIn("frame rates differ", self.diff(self.old, new).stderr)
 
+    def test_sound_that_starts_first_adds_nothing(self):
+        for name in ("sound.mkv", "sound.flv"):
+            with self.subTest(name=name):
+                new = self.dir / name
+                ffmpeg("-itsoffset", 0.5, "-i", self.old, "-f", "lavfi", "-i", "sine=d=8", "-c:v", "copy", "-c:a", "aac", new)
+                self.assertEqual([], self.changes(new))
+
+    def test_half_the_frame_rate_has_no_changes(self):
+        half = self.make("half.mp4", "fps=12")
+        self.assertEqual(([], []), (self.changes(half), self.changes(self.old, half)))
+
+    def test_very_high_frame_rate(self):
+        fast = self.make("480.mp4", "trim=end_frame=96,setpts=N/480/TB,fps=480")
+        self.assertEqual([], self.changes(fast, fast))
+
+    def test_a_clip_of_a_few_frames_is_placed(self):
+        clip = self.make("clip.mp4", "trim=start_frame=50:end_frame=58,setpts=PTS-STARTPTS")
+        self.assertEqual([("removed", [0, 50], [0, 0], None), ("removed", [58, 192], [8, 8], None)], self.changes(clip))
+
     def test_odd_names(self):
         for name in ("-dash.mp4", "a b.mp4", "concat:x|y.mp4", "50%d.mp4"):
             shutil.copy(self.old, self.dir / name)
@@ -78,6 +97,12 @@ class Media(unittest.TestCase):
         ffmpeg("-f", "lavfi", "-i", "sine=d=1", sound)
         text = self.dir / "text.mp4"
         text.write_text("not a video")
+        half = self.dir / "half.mkv"
+        ffmpeg("-i", self.old, "-c", "copy", half)
+        half.write_bytes(half.read_bytes()[:half.stat().st_size // 2])
+        out = self.diff(half, half)
+        self.assertEqual((2, "no changes found\n"), (out.returncode, out.stdout))
+        self.assertIn("may be damaged", out.stderr)
         cut_off = self.dir / "cut_off.mp4"
         cut_off.write_bytes(self.old.read_bytes()[:20000])
         playlist = self.dir / "list.m3u8"
