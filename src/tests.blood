@@ -15,9 +15,11 @@ fn track(seeds: Vec<u64>) -> videodiff.align.Track {
     t
 }
 
-fn show(old: Vec<u64>, new: Vec<u64>) -> str {
+fn show(old: Vec<u64>, new: Vec<u64>) -> str { pieces(videodiff.align.runs(track(old), track(new))) }
+
+fn pieces(runs: Vec<videodiff.align.Run>) -> str {
     let out = ""
-    for r in videodiff.align.runs(track(old), track(new)) {
+    for r in runs {
         let word = match r.kind { .Same => "same", .Removed => "removed", .Added => "added" }
         out.push("$word ${r.a} ${r.b} ${r.len};")
     }
@@ -59,6 +61,39 @@ test "a cut and an insert of the same length don't cancel out" {
     let new = without(200, 40, 49)
     for i in 0..10u64 { new.push(500 + i) }
     assert show(upto(200), new) == "same 0 0 40;removed 40 40 10;same 50 40 150;added 200 190 10;"
+}
+
+// Footage that differs a little in every frame, with an animated panel over a fifth of it from frame `start` to 110.
+fn with_panel(start: u64) -> videodiff.align.Track {
+    let t = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        let px: Vec<u8> = []
+        let panel = frame(i + 1000 - start)
+        let scene = frame(i)
+        for y in 0..videodiff.align.HEIGHT {
+            for x in 0..videodiff.align.WIDTH {
+                let at = y * videodiff.align.WIDTH + x
+                if i >= start && i < 110 && x < 40 && y < 27 { px.push(panel[at]) }
+                else { px.push(90 + scene[at] / 16) }
+            }
+        }
+        t.push(px)
+    }
+    t
+}
+
+test "a graphic that starts later isn't a cut" {
+    assert pieces(videodiff.align.runs(with_panel(40), with_panel(50))) == "same 0 0 200;"
+    assert pieces(videodiff.align.runs(with_panel(50), with_panel(40))) == "same 0 0 200;"
+}
+
+test "a detour in several steps goes entirely" {
+    let detour: Vec<videodiff.align.Run> = []
+    for (kind, a, b, len) in [
+        (videodiff.align.Kind.Same, 0u64, 0u64, 20u64), (.Added, 20, 20, 17), (.Same, 20, 37, 12), (.Added, 32, 49, 22),
+        (.Same, 32, 71, 9), (.Removed, 41, 80, 39), (.Same, 80, 80, 20),
+    ] { detour.push(videodiff.align.Run { kind: kind, a: a, b: b, len: len, slack: 0 }) }
+    assert pieces(videodiff.align.straighten(track(upto(100)), track(upto(100)), detour)) == "same 0 0 100;"
 }
 
 test "very short videos work" {

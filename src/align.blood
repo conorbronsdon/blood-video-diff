@@ -19,6 +19,8 @@ const JUMP: i64 = 10368
 // How much better a detour (frames added, then as many removed, or the other way round) must match than going straight on.
 // Heavy compression makes slow motion lag a frame behind, which looks like a small detour.
 const DETOUR: u64 = 165888
+// Tiles further apart than this, 4 gray levels, count as changed.
+const TILE: u32 = 48
 const NEVER: i64 = 1_000_000_000_000_000
 const FAR: u64 = 1_000_000_000_000
 const REMOVED: u32 = 0x8000_0000
@@ -68,6 +70,16 @@ fn distance(a: [u16], b: [u16]) -> u64 requires a.len() == b.len() {
 fn frame_cost(old: Track, new: Track, a: u64, b: u64) -> u64 {
     let d = distance(old.tiles[a * TILES..(a + 1) * TILES], new.tiles[b * TILES..(b + 1) * TILES])
     std.num.min(d, FRAME_MAX)
+}
+
+fn changed_tiles(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..len * TILES {
+        let x = old.tiles[a * TILES + i].to_u32()
+        let y = new.tiles[b * TILES + i].to_u32()
+        if (if x > y { x - y } else { y - x }) > TILE { n += 1 }
+    }
+    n
 }
 
 fn window_cost(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
@@ -290,47 +302,55 @@ fn total(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
 fn opposite(x: Run, y: Run) -> bool { x.kind != .Same && y.kind != .Same && x.kind != y.kind }
 
 // Takes out detours that the match doesn't clearly support.
-fn straighten(old: Track, new: Track, runs: Vec<Run>) -> Vec<Run> {
+pub fn straighten(old: Track, new: Track, runs: Vec<Run>) -> Vec<Run> {
     let out: Vec<Run> = []
     for next in runs {
-        out.push(next)
-        let n = out.len()
-        if n < 3 || out[n - 2].kind != .Same || !opposite(out[n - 3], out[n - 1]) { continue }
-        let first = out[n - 3]
-        let mid = out[n - 2]
-        let last = out[n - 1]
-        // The shorter jump goes, and the longer one shrinks by as much. Between them the footage lines up as it did outside.
-        let short = std.num.min(first.len, last.len)
-        let drop_first = first.len == short
-        let a = if drop_first { first.a } else if first.kind == .Removed { mid.a - short } else { mid.a }
-        let b = if drop_first { first.b } else if first.kind == .Added { mid.b - short } else { mid.b }
-        let straight = total(old, new, a, b, std.num.min(mid.len + short, std.num.min(old.frames - a, new.frames - b)))
-        let detour = total(old, new, mid.a, mid.b, mid.len)
-        if straight >= detour + DETOUR + short * FRAME_MAX { continue }
-        out.truncate(n - 3)
-        if !drop_first { out.push(Run { len: first.len - short, ..first }) }
-        let len = mid.len + short
-        let joined = drop_first && out.len() > 0 && out[out.len() - 1].kind == .Same
-        if joined {
+        // Taking out a detour can leave matched footage side by side.
+        if next.kind == .Same && out.len() > 0 && out[out.len() - 1].kind == .Same {
             let p = out.len() - 1
-            out[p].len += len
-        } else { out.push(Run { kind: .Same, a: a, b: b, len: len, slack: 0 }) }
-        if drop_first && last.len > short {
-            let rest = last.len - short
-            out.push(Run { kind: last.kind, a: a + len, b: b + len, len: rest, slack: last.slack })
+            out[p].len += next.len
+            continue
         }
-    }
-    joined_up(out)
-}
-
-// Joins neighbors that taking out a detour left side by side.
-fn joined_up(runs: Vec<Run>) -> Vec<Run> {
-    let out: Vec<Run> = []
-    for r in runs {
-        let n = out.len()
-        if n > 0 && out[n - 1].kind == .Same && r.kind == .Same { out[n - 1].len += r.len } else { out.push(r) }
+        out.push(next)
+        // A detour can go out and come back in several steps, so taking one out can leave a wider one to look at.
+        while drop_detour(old, new, mut out) {}
     }
     out
+}
+
+// Takes out the detour that `out` ends with, or shortens it, unless the match clearly supports it.
+fn drop_detour(old: Track, new: Track, mut out: Vec<Run>) -> bool {
+    let n = out.len()
+    if n < 3 || out[n - 2].kind != .Same || !opposite(out[n - 3], out[n - 1]) { return false }
+    let first = out[n - 3]
+    let mid = out[n - 2]
+    let last = out[n - 1]
+    // The shorter jump goes, and the longer one shrinks by as much. Between them the footage lines up as it did outside.
+    let short = std.num.min(first.len, last.len)
+    let drop_first = first.len == short
+    let a = if drop_first { first.a } else if first.kind == .Removed { mid.a - short } else { mid.a }
+    let b = if drop_first { first.b } else if first.kind == .Added { mid.b - short } else { mid.b }
+    let straight = total(old, new, a, b, std.num.min(mid.len + short, std.num.min(old.frames - a, new.frames - b)))
+    let detour = total(old, new, mid.a, mid.b, mid.len)
+    // A big graphic that moved in time can match better on a detour, but then the footage around it doesn't.
+    // So the detour must also leave less of the picture changed.
+    let across = mid.a + b - a
+    let fits = across + mid.len <= new.frames
+    let calmer = !fits || changed_tiles(old, new, mid.a, mid.b, mid.len) < changed_tiles(old, new, mid.a, across, mid.len)
+    if straight >= detour + DETOUR + short * FRAME_MAX && calmer { return false }
+    out.truncate(n - 3)
+    if !drop_first { out.push(Run { len: first.len - short, ..first }) }
+    let len = mid.len + short
+    let joined = drop_first && out.len() > 0 && out[out.len() - 1].kind == .Same
+    if joined {
+        let p = out.len() - 1
+        out[p].len += len
+    } else { out.push(Run { kind: .Same, a: a, b: b, len: len, slack: 0 }) }
+    if drop_first && last.len > short {
+        let rest = last.len - short
+        out.push(Run { kind: last.kind, a: a + len, b: b + len, len: rest, slack: last.slack })
+    }
+    true
 }
 
 // Footage before the jump lines up at (a0, b0) and footage after it at (a1, b1).
