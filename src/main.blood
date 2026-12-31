@@ -2,11 +2,12 @@
 namespace videodiff
 
 const USAGE: str = """
-usage: video-diff [--json] OLD NEW
+usage: video-diff [--sound] [--json] OLD NEW
 
 Lists the footage that was removed, added or changed between two versions of a video.
-It compares pictures only, not sound. ffmpeg and ffprobe must be installed.
+It compares pictures, or with --sound the sound. ffmpeg and ffprobe must be installed.
 
+  --sound  compare the sound instead of the pictures; audio files work too
   --json   print one JSON object instead of text
 
 exit status: 0 no changes found, 1 changes found, 2 something went wrong
@@ -94,14 +95,44 @@ fn find_changes(old_path: str, new_path: str, fps: video.Info, runs: Vec<align.R
     out
 }
 
+fn load_sound(path: str, mut damage: Vec<str>) -> Vec<i16> needs { std.sys.Process } fails { video.Problem } {
+    video.probe_sound(path)?
+    // Ten milliseconds at a time, two bytes a sample.
+    let size = soundtrack.RATE / 50
+    let f = video.open_sound(path, soundtrack.RATE, size)?
+    defer video.Frames.stop(move f)
+    let out: Vec<i16> = []
+    while f.ready()? {
+        sound.push_samples(f.frame(), mut out)
+        f.next()
+    }
+    if f.finish()? is .Some(said) { damage.push("$path may be damaged, so this can be wrong. ffmpeg said: $said") }
+    if out.is_empty() { fail video.Problem.NoSound { path: path.clone() } }
+    out
+}
+
+fn run_sound(old_path: str, new_path: str, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { video.Problem, std.sys.IoError } {
+    let damage: Vec<str> = []
+    let old = load_sound(old_path, mut damage)?
+    let new = load_sound(new_path, mut damage)?
+    let found = sound.compare(old, new)
+    std.sys.Stdio.write_out(if json { sound_report.json(found, old.len(), new.len()) } else { sound_report.text(found.changes) })?
+    if found.rough { std.sys.Stdio.eprintln("note: the two files sound different all the way through, so only bigger changes are listed.") }
+    for line in damage { std.sys.Stdio.eprintln("video-diff: $line") }
+    if !damage.is_empty() { return 2 }
+    if found.changes.is_empty() { 0 } else { 1 }
+}
+
 fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { video.Problem, std.sys.IoError } {
     let json = false
+    let by_sound = false
     let paths: Vec<str> = []
     let plain = false
     for arg in args {
         if plain || !arg.starts_with("-") { paths.push(arg.clone()) }
         else if arg == "--" { plain = true }
         else if arg == "--json" { json = true }
+        else if arg == "--sound" { by_sound = true }
         else if arg == "--help" || arg == "-h" {
             std.sys.Stdio.write_out(USAGE)?
             return 0
@@ -114,6 +145,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { vi
         std.sys.Stdio.eprintln(USAGE.trim())
         return 2
     }
+    if by_sound { return run_sound(paths[0], paths[1], json)? }
     let a = video.probe(paths[0])?
     let b = video.probe(paths[1])?
     let fps = a.shared(b)
@@ -135,6 +167,7 @@ pub fn main() {
         let code = run(std.os.args()) catch {
             video.Problem.NoTool { name } => complain("can't run $name. Install ffmpeg and try again")
             video.Problem.NoVideo { path } => complain("found no video in $path")
+            video.Problem.NoSound { path } => complain("found no sound in $path")
             video.Problem.Failed { path } => complain("ffmpeg couldn't read $path")
             std.sys.IoError { .. } => complain("couldn't print the result")
         }

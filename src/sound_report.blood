@@ -1,0 +1,80 @@
+// Prints sound changes in the same style as picture changes.
+namespace videodiff.sound_report
+
+fn ms(sample: u64) -> u64 { sample * 1000 / videodiff.soundtrack.RATE }
+
+fn time(sample: u64) -> str { videodiff.report.clock(ms(sample)) }
+
+fn seconds(ms: u64) -> str { "${ms / 1000}.${videodiff.report.pad(ms % 1000 / 10, 2)} seconds" }
+
+fn word(what: videodiff.sound.What) -> str {
+    match what {
+        .Removed => "removed", .Added => "added", .Muted => "muted", .Louder => "louder", .Quieter => "quieter", .Changed => "changed",
+    }
+}
+
+// Whole decibels, rounded to the nearest.
+fn decibels(half: i64) -> i64 { ((if half < 0 { -half } else { half }) + 1) / 2 }
+
+fn text_line(c: videodiff.sound.Change) -> str {
+    let old = "${time(c.old_from)} to ${time(c.old_to)}"
+    let new = "${time(c.new_from)} to ${time(c.new_to)}"
+    // Anything under 50 ms can't be heard as a different place.
+    let about = if ms(c.slack) >= 50 { ", give or take ${seconds(ms(c.slack))}" } else { "" }
+    let long = seconds(ms(c.new_to - c.new_from))
+    match c.what {
+        .Removed => "removed  old $old (${seconds(ms(c.old_to - c.old_from))}$about), cut is at ${time(c.new_from)} in new",
+        .Added => "added    new $new ($long$about)",
+        .Muted => "muted    new $new ($long), old $old",
+        .Louder => "louder   new $new ($long), by about ${decibels(c.level)} dB, old $old",
+        .Quieter => "quieter  new $new ($long), by about ${decibels(c.level)} dB, old $old",
+        .Changed => "changed  new $new ($long), old $old",
+    }
+}
+
+pub fn text(changes: Vec<videodiff.sound.Change>) -> str {
+    let out = ""
+    for c in changes {
+        out.push(text_line(c))
+        out.push("\n")
+    }
+    out.push(if changes.is_empty() { "no changes found" } else { videodiff.report.count(changes.len(), "change") })
+    out.push("\n")
+    out
+}
+
+@derive(std.Json)
+struct JsonChange {
+    change: str,
+    old_ms: Vec<u64>,
+    new_ms: Vec<u64>,
+    old_time: Vec<str>,
+    new_time: Vec<str>,
+    slack_ms: u64,
+    @std.Json(omit_empty)
+    level_db: Option<i64>,
+}
+
+@derive(std.Json)
+struct JsonReport { version: u64, compared: str, old_ms: u64, new_ms: u64, only_bigger_changes: bool, changes: Vec<JsonChange> }
+
+pub fn json(found: videodiff.sound.Result, old: u64, new: u64) -> str {
+    let list: Vec<JsonChange> = []
+    for c in found.changes {
+        let level: Option<i64> = .None
+        if c.what == .Louder { level = .Some(decibels(c.level)) }
+        if c.what == .Quieter { level = .Some(-decibels(c.level)) }
+        list.push(JsonChange {
+            change: word(c.what),
+            old_ms: [ms(c.old_from), ms(c.old_to)],
+            new_ms: [ms(c.new_from), ms(c.new_to)],
+            old_time: [time(c.old_from), time(c.old_to)],
+            new_time: [time(c.new_from), time(c.new_to)],
+            slack_ms: ms(c.slack),
+            level_db: level,
+        })
+    }
+    let out = std.json.encode(JsonReport { version: 1, compared: "sound", old_ms: ms(old), new_ms: ms(new), only_bigger_changes: found.rough, changes: move list })
+    out.push("\n")
+    out
+}

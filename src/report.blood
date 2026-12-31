@@ -17,13 +17,14 @@ pub struct Change {
 }
 
 // h:mm:ss.mmm, rounded down.
-pub fn time(frame: u64, fps: videodiff.video.Info) -> str {
-    let ms = frame * fps.den * 1000 / fps.num
+pub fn time(frame: u64, fps: videodiff.video.Info) -> str { clock(frame * fps.den * 1000 / fps.num) }
+
+pub fn clock(ms: u64) -> str {
     let s = ms / 1000
     "${s / 3600}:${pad(s / 60 % 60, 2)}:${pad(s % 60, 2)}.${pad(ms % 1000, 3)}"
 }
 
-fn pad(n: u64, width: u64) -> str {
+pub fn pad(n: u64, width: u64) -> str {
     let digits = "$n"
     let out = ""
     for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
