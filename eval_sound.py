@@ -3,10 +3,13 @@
     python3 eval_sound.py tuning 1 12          # set, first seed, how many pairs
     python3 eval_sound.py held-out 9001 24
     python3 eval_sound.py unedited 5001 24
+    python3 eval_sound.py between-steps 9501 12
     python3 eval_sound.py held-out 9900 1 --minutes 60
 
 Speech comes from FFmpeg's flite voices, so FFmpeg needs libflite. The tuning and held-out sets use different voices,
-words, music and encoders. Thresholds may only be changed while looking at the tuning set and unedited pairs below seed 5000.
+words, music and encoders. In between-steps every edit starts and ends on a video frame at 24, 25, 29.97 or 30 frames per
+second, which is mostly not a whole number of the 20 ms steps the search takes, and one file gets many of them, with
+inserts just over 30 seconds and up to 120. Thresholds may only be changed while looking at the tuning set and unedited pairs below seed 5000.
 
 An edit counts as found if a line of the right kind starts within 0.25 s of it, plus any "give or take". The length of a
 cut or insert must be right to 0.1 s, and any other change must overlap the edit and reach at most 0.5 s past it.
@@ -26,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 RATE = 24000
 NEAR = 0.25
-KIND = {"cut": "removed", "insert": "added", "mute": "muted", "louder": "louder", "quieter": "quieter", "noise": "changed", "replace": "changed"}
+KIND = {"cut": "removed", "insert": "added", "mute": "muted", "louder": "louder", "quieter": "quieter", "noise": "changed", "replace": "changed", "music": "changed"}
 SETS = {
     "tuning": {
         "voices": ("kal16", "rms"), "roots": (110.0, 130.8),
@@ -39,6 +42,7 @@ SETS = {
         "sound": ("anull", "anull", "volume=4dB", "highpass=f=70,treble=g=3", "acompressor=threshold=-24dB:ratio=4:attack=5:release=120:makeup=3"),
     },
 }
+SETS["between-steps"] = SETS["held-out"]
 SETS["unedited"] = {k: SETS["tuning"][k] + SETS["held-out"][k] for k in SETS["tuning"]}
 SETS["unedited"]["sound"] += ("loudnorm=I=-16", "dynaudnorm")
 SYLLABLES = [a + b for a in "b d f g k l m n p r s t v sh ch th st br".split() for b in ("a", "ee", "o", "oo", "ay", "en", "ar", "il")]
@@ -122,7 +126,7 @@ def pick_edit(rng, kind):
     """How long the edit is, in seconds. Many are short, because those are the hard ones."""
     log = lambda low, high: math.exp(rng.uniform(math.log(low), math.log(high)))
     return {"cut": log(0.08, 40), "insert": log(0.08, 120), "mute": log(0.08, 4), "louder": log(0.4, 15), "quieter": log(0.4, 15),
-            "noise": log(0.08, 1.5), "replace": log(0.12, 5)}[kind]
+            "music": rng.uniform(6, 30), "noise": log(0.08, 1.5), "replace": log(0.12, 5)}[kind]
 
 
 def noise(rng, count, loud):
@@ -136,7 +140,14 @@ def noise(rng, count, loud):
     return shape, out
 
 
-def edit(rng, old, spare, count):
+def frame_edit(rng, kind, length, at, fps):
+    """The same edit, moved to the nearest video frames. Inserts are short, just over 30 seconds, or 1 to 2 minutes."""
+    if kind == "insert":
+        length = rng.choice((rng.uniform(0.08, 2), rng.uniform(30.02, 36), rng.uniform(60, 120)))
+    return max(1, round(length * fps)) / fps, round(at * fps) / fps
+
+
+def edit(rng, old, spare, count, beds=None, fps=None):
     """Returns the new version and what was done to it. Edits are at least 3 seconds apart."""
     total = len(old) / RATE
     edits, taken = [], []
@@ -146,9 +157,14 @@ def edit(rng, old, spare, count):
             break
         kind = rng.choice(list(KIND))
         length = pick_edit(rng, kind)
-        length = min(length, total / 6)
+        if kind != "insert":
+            length = min(length, total / 6)
+        at = rng.uniform(1, total - (0 if kind == "insert" else length) - 1.1)
+        if fps:
+            length, at = frame_edit(rng, kind, length, at, fps)
         span = 0 if kind == "insert" else length
-        at = rng.uniform(1, total - span - 1)
+        if kind == "music" and not (beds and any(beds[0][int(at * RATE):int((at + 1) * RATE)]) and any(beds[0][int((at + length - 1) * RATE):int((at + length) * RATE)])):
+            continue
         if any(at < b + 3 and a < at + span + 3 for a, b in taken):
             continue
         here = old[int(at * RATE):int((at + max(span, 0.05)) * RATE)]
@@ -176,6 +192,8 @@ def edit(rng, old, spare, count):
                     break
             if e["kind"] == "insert":
                 at = start
+        elif e["kind"] == "music":
+            part = array.array("h", (clip(v - a + b) for v, a, b in zip(part, beds[0][start:start + size], beds[1][start:start + size])))
         elif e["kind"] == "mute":
             part = array.array("h", bytes(2 * size))
         elif e["kind"] in ("louder", "quieter"):
@@ -195,7 +213,7 @@ def score(edits, changes):
     used = set()
     for e in edits:
         size = e["seconds"]
-        e["result"] = "missed"
+        e["result"], e["lines"], e["got"] = "missed", 0, []
         for i, c in enumerate(changes):
             slack = c["slack_ms"] / 1000
             old0, old1 = (v / 1000 for v in c["old_ms"])
@@ -205,6 +223,8 @@ def score(edits, changes):
             if old0 > e["old"] + old_size + NEAR + slack or old1 < e["old"] - NEAR - slack or new0 > e["new"] + new_size + NEAR + slack or new1 < e["new"] - NEAR - slack:
                 continue
             used.add(i)
+            e["lines"] += 1
+            e["got"].append((c["change"], new0, new1))
             if e["kind"] in ("cut", "insert"):
                 got = old1 - old0 if e["kind"] == "cut" else new1 - new0
                 right = abs(got - size) <= 0.1 and abs(old0 - e["old"]) <= NEAR + slack
@@ -217,11 +237,15 @@ def score(edits, changes):
     return [c for i, c in enumerate(changes) if i not in used]
 
 
-def one(name, seed, minutes, keep):
+def make(name, seed, minutes, folder):
+    """Makes one pair of recordings, or finds the one an earlier run kept."""
+    facts = folder / f"{name}-{seed}-{minutes or 0}.json"
+    if facts.exists():
+        return json.loads(facts.read_text())
     rng = random.Random(f"{name} {seed}")
     recipe = SETS[name]
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempfile.TemporaryDirectory() as temporary:
+        tmp = Path(temporary)
         length = minutes * 60 if minutes else rng.uniform(150, 420)
         voices = rng.sample(recipe["voices"], 2)
         half = speech(rng, tmp, voices[0], length / 2) + speech(rng, tmp, voices[1], length / 2)
@@ -231,26 +255,42 @@ def one(name, seed, minutes, keep):
         # Under everything, or only at the start like an intro.
         if bed and rng.random() < 0.5:
             bed = bed[:int(length * RATE / 5)] + array.array("h", bytes(2 * (len(half) - int(length * RATE / 5))))
-        old = mix(tmp, [(half, 1.0)] + ([(bed, rng.uniform(0.1, 0.35))] if bed else []))
+        beds = None
+        if bed:
+            gain = rng.uniform(0.1, 0.35)
+            other = music(rng, rng.choice(recipe["roots"]) * 1.1, length)
+            beds = [array.array("h", (int(v * gain) for v in b)) for b in (bed, other)]
+        old = mix(tmp, [(half, 1.0)] + ([(beds[0], 1.0)] if beds else []))
+        fps = rng.choice((24, 25, 30000 / 1001, 30)) if name == "between-steps" else None
         if name == "unedited":
             new, edits = old, []
         else:
-            new, edits = edit(rng, old, spare, rng.randint(3, 10) if not minutes else rng.randint(12, 30))
+            new, edits = edit(rng, old, spare, rng.randint(12, 30) if minutes else rng.randint(12, 20) if fps else rng.randint(3, 10), beds, fps)
         first, second = rng.choice(recipe["encoders"]), rng.choice(recipe["encoders"])
         sound = rng.choice(recipe["sound"])
-        folder = Path(keep) if keep else tmp
-        a, b = folder / f"{name}-{seed}-old.{first[0]}", folder / f"{name}-{seed}-new.{second[0]}"
-        write(a, old, "anull", first[1], first[2])
-        write(b, new, sound, second[1], second[2])
+        a, b = (f"{name}-{seed}-{minutes or 0}-{side}.{how[0]}" for side, how in (("old", first), ("new", second)))
+        write(folder / a, old, "anull", first[1], first[2])
+        write(folder / b, new, sound, second[1], second[2])
+    made = {"seed": seed, "files": [a, b], "seconds": round(length), "fps": fps, "music": has_music, "old": first, "new": second, "sound": sound, "edits": edits}
+    facts.write_text(json.dumps(made))
+    return made
+
+
+def one(name, seed, minutes, keep):
+    with tempfile.TemporaryDirectory() as temporary:
+        folder = Path(keep or temporary)
+        r = make(name, seed, minutes, folder)
         began = time.monotonic()
-        run = subprocess.run([str(HERE / "video-diff"), "--sound", "--json", str(a), str(b)], capture_output=True, text=True)
-        took = time.monotonic() - began
-        if run.returncode not in (0, 1):
-            sys.exit(f"seed {seed} failed: {run.returncode} {run.stderr}")
-        report = json.loads(run.stdout)
-        extra = score(edits, report["changes"])
-    return {"seed": seed, "seconds": round(length), "music": has_music, "old": first, "new": second, "sound": sound, "took": round(took, 1),
-            "only_bigger_changes": report["only_bigger_changes"], "edits": edits, "false_flags": extra}
+        run = subprocess.run([str(HERE / "video-diff"), "--sound", "--json", *(str(folder / f) for f in r["files"])], capture_output=True, text=True)
+        r["took"] = round(time.monotonic() - began, 1)
+    if run.returncode not in (0, 1):
+        sys.exit(f"seed {seed} failed: {run.returncode} {run.stderr}")
+    report = json.loads(run.stdout)
+    r["only_bigger_changes"] = report["only_bigger_changes"]
+    r["false_flags"] = score(r["edits"], report["changes"])
+    for c in r["false_flags"]:
+        c["after_edit"] = sum(e["new"] * 1000 < c["new_ms"][0] for e in r["edits"])
+    return r
 
 
 def main():
@@ -259,7 +299,7 @@ def main():
     ask.add_argument("first", type=int)
     ask.add_argument("count", type=int)
     ask.add_argument("--minutes", type=int)
-    ask.add_argument("--keep", help="keep the recordings in this folder")
+    ask.add_argument("--keep", help="keep the recordings in this folder, and use them again next time")
     ask.add_argument("--out", help="write every result to this file as JSON lines")
     args = ask.parse_args()
     results = []
@@ -272,7 +312,7 @@ def main():
         for e in bad:
             print("   ", e["result"], {k: round(v, 3) if isinstance(v, float) else v for k, v in e.items() if k != "result"})
         for c in r["false_flags"][:8]:
-            print("    false flag", c["change"], c["new_time"], c.get("level_db", ""))
+            print("    false flag after edit", c["after_edit"], c["change"], c["new_time"], c.get("level_db", ""))
         sys.stdout.flush()
         if args.out:
             with open(args.out, "a") as f:
@@ -283,6 +323,11 @@ def main():
         mine = [e["result"] for e in edits if e["kind"] == kind]
         if mine:
             print(f"  {kind:8} {len(mine):4} edits  {mine.count('found'):4} found  {mine.count('wrong kind'):4} wrong kind  {mine.count('missed'):4} missed")
+    swaps = [e["lines"] for e in edits if e["kind"] == "music"]
+    if swaps:
+        print(f"  lines for each music swap: {sorted(swaps)}")
+    flags = [c["after_edit"] for r in results for c in r["false_flags"]]
+    print("  false flags before the first edit, after the first, and so on:", [flags.count(n) for n in range(max((len(r["edits"]) for r in results), default=0) + 1)])
     for low, high in ((0, 0.15), (0.15, 0.5), (0.5, 999)):
         mine = [e["result"] for e in edits if low <= e["seconds"] < high]
         if mine:

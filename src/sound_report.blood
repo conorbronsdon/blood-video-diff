@@ -28,7 +28,7 @@ fn text_line(c: videodiff.sound.Change) -> str {
         .Muted => "muted    new $new ($long), old $old",
         .Louder => "louder   new $new ($long), by about ${decibels(c.level)} dB, old $old",
         .Quieter => "quieter  new $new ($long), by about ${decibels(c.level)} dB, old $old",
-        .Changed => "changed  new $new ($long), old $old",
+        .Changed => "changed  new $new ($long${if c.times > 1 { ", on and off" } else { "" }}), old $old",
     }
 }
 
@@ -51,6 +51,7 @@ struct JsonChange {
     old_time: Vec<str>,
     new_time: Vec<str>,
     slack_ms: u64,
+    times: u64,
     @std.Json(omit_empty)
     level_db: Option<i64>,
 }
@@ -71,6 +72,7 @@ pub fn json(found: videodiff.sound.Result, old: u64, new: u64) -> str {
             old_time: [time(c.old_from), time(c.old_to)],
             new_time: [time(c.new_from), time(c.new_to)],
             slack_ms: ms(c.slack),
+            times: c.times,
             level_db: level,
         })
     }

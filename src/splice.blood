@@ -2,8 +2,9 @@
 namespace videodiff.splice
 
 const HOP: u64 = videodiff.soundtrack.HOP
-// Every BLOCK samples, the loudest WINDOW samples are matched by their waveform.
+// Every BLOCK samples, a few of the loudest WINDOW samples are matched by their waveform.
 const BLOCK: u64 = 80000
+const PLACES: u64 = 4
 const WINDOW: u64 = 6400
 // How far off, in samples, a stretch can be before that.
 const NEAR: i64 = 800
@@ -19,10 +20,15 @@ pub struct Piece { from: u64, to: u64, shift: i64, slack: u64 }
 @derive(Copy)
 struct Fit { shift: i64, like: f32 }
 
+// Compares how the waveforms move and not where they are, because tone settings shift deep sounds in time.
 @overflow(wrap)
 fn product(a: [i16], b: [i16]) -> i64 requires a.len() == b.len() {
     let sum: i64 = 0
-    for i in 0..a.len() { sum = sum + (a[i].to_i32() * b[i].to_i32()).to_i64() }
+    for i in 1..a.len() {
+        let x = (a[i].to_i32() - a[i - 1].to_i32()) / 2
+        let y = (b[i].to_i32() - b[i - 1].to_i32()) / 2
+        sum = sum + (x * y).to_i64()
+    }
     sum
 }
 
@@ -32,13 +38,18 @@ fn likeness(a: [i16], b: [i16]) -> f32 {
     if size < 1.0f32 { 0.0f32 } else { product(a, b).to_f32() / size }
 }
 
-fn best_fit(old: [i16], new: [i16], at: u64, around: i64, reach: i64) -> Fit {
+// The shift within `reach` of `around` that fits best at all of `places` together. A steady voice nearly matches itself one
+// buzz earlier or later, but the next word has another buzz.
+fn best_fit(old: [i16], new: [i16], places: Vec<u64>, around: i64, reach: i64) -> Fit {
     let best = Fit { shift: around, like: 0.0f32 }
-    let piece = old[at..at + WINDOW]
     for by in around - reach..=around + reach {
-        let b = at.to_i64() + by
-        if b < 0 || b.to_u64() + WINDOW > new.len() { continue }
-        let like = likeness(piece, new[b.to_u64()..b.to_u64() + WINDOW])
+        let sum: f32 = 0.0
+        for at in places {
+            let b = at.to_i64() + by
+            if b < 0 || b.to_u64() + WINDOW > new.len() { continue }
+            sum = sum + likeness(old[at..at + WINDOW], new[b.to_u64()..b.to_u64() + WINDOW])
+        }
+        let like = sum / places.len().to_f32()
         if like > best.like { best = Fit { shift: by, like: like } }
     }
     best
@@ -60,7 +71,7 @@ fn loudest(old: [i16], from: u64, to: u64) -> u64 {
 }
 
 @derive(Copy)
-struct Anchor { at: u64, shift: i64, like: f32 }
+struct Anchor { first: u64, last: u64, shift: i64, like: f32 }
 
 fn far(a: i64, b: i64) -> bool { (if a > b { a - b } else { b - a }) >= JUMP.to_i64() }
 
@@ -68,18 +79,22 @@ fn far(a: i64, b: i64) -> bool { (if a > b { a - b } else { b - a }) >= JUMP.to_
 fn anchors(old: [i16], new: [i16], from: u64, to: u64, rough: i64) -> Vec<Anchor> {
     let seen: Vec<Anchor> = []
     let last = rough
-    let p = from
-    while p + WINDOW <= to {
-        let end = if p + BLOCK + BLOCK / 2 > to { to } else { p + BLOCK }
-        let at = loudest(old, p, end)
-        let fit = best_fit(old, new, at, last, 32)
-        if fit.like < 0.95f32 {
-            let wide = best_fit(old, new, at, rough, NEAR)
-            if wide.like > fit.like + 0.02f32 { fit = wide }
+    // Where a stretch starts and ends is only roughly known, so its edges can hold sound from the other side of a cut.
+    let edge = if to - from > WINDOW * 5 { WINDOW } else { 0 }
+    let p = from + edge
+    while p + WINDOW <= to - edge {
+        let end = if p + BLOCK + BLOCK / 2 > to - edge { to - edge } else { p + BLOCK }
+        let places: Vec<u64> = []
+        let share = std.num.max((end - p) / PLACES, WINDOW)
+        for k in 0..PLACES { if p + (k + 1) * share <= end { places.push(loudest(old, p + k * share, p + (k + 1) * share)) } }
+        let fit = if seen.is_empty() { best_fit(old, new, places, rough, NEAR) } else { best_fit(old, new, places, last, 32) }
+        if !seen.is_empty() && fit.like < 0.9f32 {
+            let wide = best_fit(old, new, places, rough, NEAR)
+            if wide.like > fit.like + 0.05f32 { fit = wide }
         }
-        if fit.like > 0.5f32 {
+        if fit.like > 0.4f32 {
             last = fit.shift
-            seen.push(Anchor { at: at, shift: fit.shift, like: fit.like })
+            seen.push(Anchor { first: places[0], last: places[places.len() - 1], shift: fit.shift, like: fit.like })
         }
         p = end
     }
@@ -87,7 +102,7 @@ fn anchors(old: [i16], new: [i16], from: u64, to: u64, rough: i64) -> Vec<Anchor
     let out: Vec<Anchor> = []
     for i in 0..seen.len() {
         let here = seen[i]
-        let agrees = !far(here.shift, rough) && seen.len() == 1
+        let agrees = seen.len() == 1
         if i > 0 && !far(here.shift, seen[i - 1].shift) { agrees = true }
         if i + 1 < seen.len() && !far(here.shift, seen[i + 1].shift) { agrees = true }
         if agrees || here.like > 0.9f32 { out.push(here) }
@@ -126,9 +141,12 @@ fn unlike(whole: [i16], other: [i16], p: u64, by: i64) -> f32 {
     let a = whole[p..p + GRAIN]
     let b = other[q.to_u64()..q.to_u64() + GRAIN]
     // Two silences are alike.
-    let quiet = 40_000i64
-    if product(a, a) < quiet && product(b, b) < quiet { return 0.0f32 }
-    1.0f32 - std.num.max(likeness(a, b), 0.0f32)
+    let quiet = 20_000i64
+    let x = product(a, a)
+    let y = product(b, b)
+    if x < quiet && y < quiet { return 0.0f32 }
+    // Unlike `likeness` this counts a difference in level too, which tells a word's start from its middle.
+    1.0f32 - std.num.max(2.0f32 * product(a, b).to_f32() / (x + y).to_f32(), 0.0f32)
 }
 
 pub fn pieces(old: [i16], new: [i16], stretches: Vec<videodiff.soundtrack.Stretch>) -> Vec<Piece> {
@@ -145,8 +163,8 @@ pub fn pieces(old: [i16], new: [i16], stretches: Vec<videodiff.soundtrack.Stretc
         }
         for i in 0..found.len() {
             // Between two places in one stretch the jump can be anywhere. Between two stretches it's near where they meet.
-            let low = if i == 0 { from } else { found[i - 1].at }
-            join(old, new, mut out, low, found[i].at, to, found[i].shift)
+            let low = if i == 0 { from } else { found[i - 1].first }
+            join(old, new, mut out, low, found[i].last, to, found[i].shift)
         }
     }
     out

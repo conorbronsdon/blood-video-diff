@@ -7,22 +7,19 @@ const BANDS: u64 = 16
 const STEP: u64 = 160
 const WINDOW: u64 = 512
 // Levels here are in half decibels. DEPTH is how far below the loudest sound a change is still looked for, and MASKED is
-// how far below the loudest pitch at that moment one can no longer be heard.
+// how far below the loudest pitch within 50 ms one can no longer be heard, which is also where encoders put their errors.
 const DEPTH: i64 = 80
 const MASKED: i64 = 60
-// How different sound has to be to count, when the two files are otherwise nearly the same.
-const SHAPE: i64 = 14
-const BRIEF: i64 = 14
-const LASTING: i64 = 6
 // A muted moment had sound this far above the quietest that counts.
 const HEARD: i64 = 30
 
 @derive(Copy, Eq, Show)
 pub enum What { Removed, Added, Muted, Louder, Quieter, Changed }
 
-// Positions are samples from the start. `level` is how much louder or quieter it got, in half decibels.
+// Positions are samples from the start. `level` is how much louder or quieter it got, in half decibels, and `times` is how
+// many separate changes the range covers.
 @derive(Copy, Eq, Show)
-pub struct Change { what: What, old_from: u64, old_to: u64, new_from: u64, new_to: u64, slack: u64, level: i64 }
+pub struct Change { what: What, old_from: u64, old_to: u64, new_from: u64, new_to: u64, slack: u64, level: i64, times: u64 }
 
 pub struct Result { changes: Vec<Change>, rough: bool }
 
@@ -91,7 +88,8 @@ fn Tally.join(mut t: Tally, other: Tally) {
 }
 
 // What a re-encode or a remaster did to the whole recording: a level change for each band, and one for each loudness.
-struct Usual { band: Vec<i64>, floor: i64, gain: Vec<i64> }
+// `near` is the loudest band around each row.
+struct Usual { band: Vec<i64>, floor: i64, near: Vec<i64>, gain: Vec<i64> }
 
 const LOUDNESS: i64 = 6
 
@@ -116,13 +114,13 @@ fn usual_bands(rows: Rows) -> Vec<i64> {
 // One moment: how much each band changed beyond the usual, how much all of them did, and how loud it was and is.
 struct Moment { diff: [i64; 16], weight: [i64; 16], gain: i64, was: i64, is: i64 }
 
-fn moment(rows: Rows, i: u64, band: Vec<i64>, floor: i64) -> Moment {
+fn moment(rows: Rows, i: u64, band: Vec<i64>, floor: i64, near: i64) -> Moment {
     let m = Moment { diff: [0; 16], weight: [0; 16], gain: 0, was: 0, is: 0 }
     for b in 0..BANDS {
         m.was = std.num.max(m.was, rows.old[i * BANDS + b].to_i64() + band[b])
         m.is = std.num.max(m.is, rows.new[i * BANDS + b].to_i64())
     }
-    let quiet = std.num.max(floor, std.num.max(m.was, m.is) - MASKED)
+    let quiet = std.num.max(floor, near - MASKED)
     let sorted: [i64; 16] = [0; 16]
     let n: u64 = 0
     for b in 0..BANDS {
@@ -150,7 +148,7 @@ fn score(rows: Rows, usual: Usual) -> Scores {
     let s = Scores { shape: [], gain: [], muted: [], sounding: [] }
     let all: Vec<i16> = []
     for i in 0..rows.at.len() {
-        let m = moment(rows, i, usual.band, usual.floor)
+        let m = moment(rows, i, usual.band, usual.floor, usual.near[i])
         s.gain.push((m.gain - usual.gain[bin(m.was)]).to_i16())
         s.muted.push(m.was > usual.floor + HEARD && m.is <= usual.floor + 4)
         s.sounding.push(std.num.max(m.was, m.is) > usual.floor + 20)
@@ -184,17 +182,35 @@ fn around(rows: Rows, i: u64, reach: u64) -> (u64, u64) {
     (from, to)
 }
 
+fn loudest_near(rows: Rows, band: Vec<i64>) -> Vec<i64> {
+    let peaks: Vec<i64> = []
+    for i in 0..rows.at.len() {
+        let top: i64 = 0
+        for b in 0..BANDS { top = std.num.max(top, std.num.max(rows.old[i * BANDS + b].to_i64() + band[b], rows.new[i * BANDS + b].to_i64())) }
+        peaks.push(top)
+    }
+    let out: Vec<i64> = []
+    for i in 0..rows.at.len() {
+        let (from, to) = around(rows, i, 5)
+        let top: i64 = 0
+        for k in from..to { top = std.num.max(top, peaks[k]) }
+        out.push(top)
+    }
+    out
+}
+
 fn usual(rows: Rows) -> Usual {
     let band = usual_bands(rows)
     let levels: Vec<u8> = []
     for i in 0..rows.new.len() { levels.push(std.num.max(rows.new[i].to_i64(), std.num.clamp(rows.old[i].to_i64() + band[i % BANDS], 0i64, 255i64)).to_u8()) }
     let floor = std.num.max(videodiff.soundtrack.loud(levels).to_i64() - DEPTH, 0i64)
+    let near = loudest_near(rows, band)
     // A compressor turns loud moments down more than quiet ones, so the usual change is worked out for each loudness.
     let tallies: Vec<Tally> = []
     for _ in 0..50u64 { tallies.push(Tally.new()) }
     let every = Tally.new()
     for i in 0..rows.at.len() {
-        let m = moment(rows, i, band, floor)
+        let m = moment(rows, i, band, floor, near[i])
         if m.was <= floor + 10 { continue }
         tallies[bin(m.was)].add(m.gain)
         every.add(m.gain)
@@ -212,7 +228,7 @@ fn usual(rows: Rows) -> Usual {
         }
         gain.push(if t.n < 500 { if every.n == 0 { 0 } else { every.at(1, 2) } } else { t.at(1, 2) })
     }
-    Usual { band: move band, floor: floor, gain: move gain }
+    Usual { band: move band, floor: floor, near: move near, gain: move gain }
 }
 
 // The average level change around each row, over the moments where there's something to hear.
@@ -236,8 +252,13 @@ fn average_gain(rows: Rows, s: Scores, reach: u64) -> Vec<i64> {
 fn size(v: i64) -> i64 { if v < 0 { -v } else { v } }
 
 // Changes less than a quarter of a second apart are reported as one, as with the picture.
+// A pause doesn't count, because nothing can be told apart there, unless it's longer than a second.
 const GAP: u64 = 25
+const PAUSE: u64 = 100
 const LEAST: u64 = 3
+// A change shorter than CLEAR rows also has to go this far over the limit somewhere, because encoders smear sharp sounds.
+const CLEAR: u64 = 6
+const OVER: i64 = 4
 
 @derive(Copy)
 struct Limits { shape: i64, brief: i64, lasting: i64 }
@@ -255,68 +276,151 @@ fn find(rows: Rows) -> Result {
         briefs.add(size(brief[i]))
         lastings.add(size(lasting[i]))
     }
+    // Three moments in four are quieter than this in a pair that was only encoded again, and it grows with processing.
     let limits = Limits {
-        shape: std.num.max(SHAPE, shapes.at(9, 10) * 2),
-        brief: std.num.max(BRIEF, briefs.at(9, 10) * 2),
-        lasting: std.num.max(LASTING, lastings.at(9, 10) * 2),
+        shape: std.num.max(8i64, 6 + shapes.at(3, 4) * 2),
+        brief: std.num.max(10i64, 8 + briefs.at(3, 4) * 3),
+        lasting: std.num.max(6i64, 5 + lastings.at(3, 4) * 3),
     }
     let out: Vec<Change> = []
+    let parts: Vec<u32> = []
     let open = false
     let first: u64 = 0
     let last: u64 = 0
     let hits: u64 = 0
+    let misses: u64 = 0
+    let most: i64 = 0
     for i in 0..=rows.at.len() {
-        let hit = i < rows.at.len() && s.sounding[i]
-            && (s.muted[i] || s.shape[i].to_i64() >= limits.shape || size(brief[i]) >= limits.brief || size(lasting[i]) >= limits.lasting)
-        if open && (i == rows.at.len() || rows.part[i] != rows.part[last] || i > last + GAP) {
-            if hits >= LEAST { out.push(describe(rows, s, limits, brief, first, last + 1)) }
+        // How far this moment goes over a limit. Below zero is no change.
+        let over: i64 = -1
+        if i < rows.at.len() && s.sounding[i] {
+            over = std.num.max(s.shape[i].to_i64() - limits.shape, std.num.max(size(brief[i]) - limits.brief, size(lasting[i]) - limits.lasting))
+            if s.muted[i] { over = std.num.max(over, OVER) }
+        }
+        if open && (i == rows.at.len() || rows.part[i] != rows.part[last] || misses > GAP || i > last + PAUSE) {
+            if hits >= CLEAR || hits >= LEAST && most >= OVER {
+                out.push(describe(rows, s, limits, brief, first, last + 1))
+                parts.push(rows.part[first])
+            }
             open = false
         }
-        if !hit { continue }
+        if over < 0 {
+            if i < rows.at.len() && s.sounding[i] { misses += 1 }
+            continue
+        }
+        misses = 0
         if !open {
             open = true
             first = i
             hits = 0
+            most = 0
         }
         last = i
         hits += 1
+        most = std.num.max(most, over)
     }
-    let rough = limits.shape > SHAPE * 3 / 2 || limits.brief > BRIEF * 3 / 2 || limits.lasting > LASTING * 2
-    Result { changes: move out, rough: rough }
+    Result { changes: group(out, parts), rough: limits.shape > 12 || limits.brief > 17 || limits.lasting > 11 }
+}
+
+// Swapping the music under a voice only shows between words, which would list one edit dozens of times. So this many
+// changes in a row, each less than three seconds after the last, are listed as one.
+const MANY: u64 = 4
+const APART: u64 = 48000
+
+fn group(found: Vec<Change>, parts: Vec<u32>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let i: u64 = 0
+    while i < found.len() {
+        let j = i
+        while j + 1 < found.len() && found[i].what != .Muted && found[j + 1].what != .Muted && parts[j + 1] == parts[i]
+            && found[j + 1].new_from < found[j].new_to + APART { j += 1 }
+        if j + 1 - i >= MANY {
+            out.push(Change { what: .Changed, old_to: found[j].old_to, new_to: found[j].new_to, level: 0, times: j + 1 - i, ..found[i] })
+            i = j + 1
+            continue
+        }
+        // Too few to group, so the first stands alone and the rest get another look.
+        out.push(found[i])
+        i += 1
+    }
+    out
+}
+
+fn clear(s: Scores, limits: Limits, brief: Vec<i64>, i: u64) -> bool {
+    s.sounding[i] && (s.muted[i] || s.shape[i].to_i64() >= limits.shape || size(brief[i]) >= limits.brief)
 }
 
 fn describe(rows: Rows, s: Scores, limits: Limits, brief: Vec<i64>, from: u64, to: u64) -> Change {
     let first = from
     let end = to
     let n: i64 = 0
-    let muted: i64 = 0
-    let heard: i64 = 0
     let shaped: i64 = 0
     let gains = Tally.new()
     for i in first..end {
         if !s.sounding[i] { continue }
         n += 1
-        if s.muted[i] { muted += 1 }
         if s.shape[i].to_i64() >= limits.shape { shaped += 1 }
-        if !s.muted[i] { heard += 1 }
         gains.add(s.gain[i].to_i64())
     }
     let level = if gains.n == 0 { 0 } else { gains.at(1, 2) }
+    let up = if level > 0 { 1i64 } else { -1 }
     let what: What = .Changed
-    if muted * 10 >= n * 6 { what = .Muted }
-    else if shaped * 3 < n && size(level) >= LASTING - 1 {
+    if silence(s, from, to) is .Some((a, b)) {
+        what = .Muted
+        first = a
+        end = b
+    } else if size(level) >= 5 && shaped * 10 < n * 7 && steady(s, from, to, level) {
         what = if level > 0 { .Louder } else { .Quieter }
         // The average spreads past both ends of the change.
-        while first + 1 < end && brief[first] * (if level > 0 { 1i64 } else { -1 }) * 2 < size(level) { first += 1 }
-        while first + 1 < end && brief[end - 1] * (if level > 0 { 1i64 } else { -1 }) * 2 < size(level) { end -= 1 }
+        while first + 1 < end && brief[first] * up * 2 < size(level) { first += 1 }
+        while first + 1 < end && brief[end - 1] * up * 2 < size(level) { end -= 1 }
+    } else {
+        while first + 1 < end && !clear(s, limits, brief, first) { first += 1 }
+        while first + 1 < end && !clear(s, limits, brief, end - 1) { end -= 1 }
+        if first + 1 == end {
+            first = from
+            end = to
+        }
     }
     let a = rows.at[first]
     let b = rows.at[end - 1] + STEP
     Change {
         what: what, old_from: a, old_to: b,
         new_from: (a.to_i64() + rows.shift[first]).to_u64(), new_to: (b.to_i64() + rows.shift[end - 1]).to_u64(),
-        slack: 0, level: if what == .Louder || what == .Quieter { level } else { 0 },
+        slack: 0, level: if what == .Louder || what == .Quieter { level } else { 0 }, times: 1,
     }
+}
+
+// Whether nearly all of a change is the same level change, give or take half.
+fn steady(s: Scores, from: u64, to: u64, level: i64) -> bool {
+    let n: u64 = 0
+    let same: u64 = 0
+    for i in from..to {
+        if !s.sounding[i] { continue }
+        n += 1
+        if size(s.gain[i].to_i64() - level) * 2 <= size(level) { same += 1 }
+    }
+    same * 5 >= n * 4
+}
+
+// How many rows averaging and compression can blur the ends of a change by.
+const BLUR: u64 = 24
+
+// Where the muted part of a change starts and ends, if that's all there is to it.
+fn silence(s: Scores, from: u64, to: u64) -> Option<(u64, u64)> {
+    let a = from
+    while a < to && !s.muted[a] { a += 1 }
+    let b = to
+    while b > a && !s.muted[b - 1] { b -= 1 }
+    if b < a + LEAST || a > from + BLUR || b + BLUR < to { return .None }
+    let n: u64 = 0
+    let muted: u64 = 0
+    for i in a..b {
+        if s.sounding[i] { n += 1 }
+        if s.muted[i] { muted += 1 }
+    }
+    if muted * 10 < n * 6 { return .None }
+    .Some((a, b))
 }
 
 fn is_quiet(pcm: [i16]) -> bool {
@@ -326,21 +430,21 @@ fn is_quiet(pcm: [i16]) -> bool {
 
 // Encoders pad a file with a little silence at either end. That isn't an edit.
 const PADDING: u64 = 4000
-// Leftovers at the ends shorter than this are rounding.
-const SHORTEST: u64 = 320
+// Anything this short at an end is also left out, because some padding has a faint echo of the first sound in it.
+const SHORTEST: u64 = 1000
 
 fn end_change(what: What, old: [i16], new: [i16], a0: u64, a1: u64, b0: u64, b1: u64) -> Option<Change> {
     let len = if what == .Removed { a1 - a0 } else { b1 - b0 }
     if len < SHORTEST { return .None }
     if len < PADDING && is_quiet(if what == .Removed { old[a0..a1] } else { new[b0..b1] }) { return .None }
-    .Some(Change { what: what, old_from: a0, old_to: a1, new_from: b0, new_to: b1, slack: 0, level: 0 })
+    .Some(Change { what: what, old_from: a0, old_to: a1, new_from: b0, new_to: b1, slack: 0, level: 0, times: 1 })
 }
 
 pub fn compare(old: [i16], new: [i16]) -> Result {
     let pieces = videodiff.splice.pieces(old, new, videodiff.soundtrack.stretches(videodiff.soundtrack.Track.new(old), videodiff.soundtrack.Track.new(new)))
     let n = pieces.len()
     if n == 0 {
-        return Result { changes: [Change { what: .Changed, old_from: 0, old_to: old.len(), new_from: 0, new_to: new.len(), slack: 0, level: 0 }], rough: false }
+        return Result { changes: [Change { what: .Changed, old_from: 0, old_to: old.len(), new_from: 0, new_to: new.len(), slack: 0, level: 0, times: 1 }], rough: false }
     }
     let end = std.num.min(old.len().to_i64(), new.len().to_i64() - pieces[n - 1].shift).to_u64()
     pieces[n - 1].to = end
@@ -355,7 +459,8 @@ pub fn compare(old: [i16], new: [i16]) -> Result {
         let a1 = pieces[i].from
         let b0 = (a0.to_i64() + pieces[i - 1].shift).to_u64()
         let b1 = (a1.to_i64() + pieces[i].shift).to_u64()
-        jumps.push(Change { what: if a1 > a0 { .Removed } else { .Added }, old_from: a0, old_to: a1, new_from: b0, new_to: b1, slack: pieces[i].slack, level: 0 })
+        if a1 < a0 + STEP && b1 < b0 + STEP { continue }
+        jumps.push(Change { what: if a1 > a0 { .Removed } else { .Added }, old_from: a0, old_to: a1, new_from: b0, new_to: b1, slack: pieces[i].slack, level: 0, times: 1 })
     }
     let new_end = (end.to_i64() + pieces[n - 1].shift).to_u64()
     if end < old.len() {
