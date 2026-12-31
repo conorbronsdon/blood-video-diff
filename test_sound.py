@@ -183,7 +183,13 @@ class Sound(unittest.TestCase):
                 clip = self.save("clip.wav", self.talk[:at(size)])
                 self.assertEqual([], self.changes(clip, clip))
                 self.assertNotEqual([], self.changes(clip))
-        self.assertNotEqual([], self.changes(self.save("other.wav", self.other)))
+
+    def test_a_different_recording_isnt_the_same(self):
+        for size in (40, 75):
+            with self.subTest(size=size):
+                found = self.changes(self.save("other.wav", self.other[:at(size)]))
+                covered = sum(c["old_ms"][1] - c["old_ms"][0] for c in found)
+                self.assertGreater(covered, 30000, found)
 
     def test_mistakes_are_explained(self):
         silent_film = self.dir / "film.mp4"

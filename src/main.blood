@@ -116,7 +116,7 @@ fn run_sound(old_path: str, new_path: str, json: bool) -> u8 needs { std.sys.Pro
     let old = load_sound(old_path, mut damage)?
     let new = load_sound(new_path, mut damage)?
     let found = sound.compare(old, new)
-    std.sys.Stdio.write_out(if json { sound_report.json(found, old.len(), new.len()) } else { sound_report.text(found.changes) })?
+    std.sys.Stdio.write_out(if json { sound_report.json(found, old.len(), new.len()) } else { sound_report.text(found) })?
     if found.rough { std.sys.Stdio.eprintln("note: the two files sound different all the way through, so only bigger changes are listed.") }
     for line in damage { std.sys.Stdio.eprintln("video-diff: $line") }
     if !damage.is_empty() { return 2 }

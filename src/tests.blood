@@ -245,3 +245,56 @@ test "runs always join up" {
         assert a == 150 && b == new.len()
     }
 }
+
+// Noise that changes in pitch and loudness every tenth of a second. The same `seed` gives the same sound.
+fn babble(seed: u64, tenths: u64) -> Vec<i16> {
+    let pcm: Vec<i16> = []
+    let state = seed * 7919 + 1
+    let slow: i64 = 0
+    for t in 0..tenths {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let smooth = (state / 65536 % 12).to_i64() + 1
+        let loud = (state / 1024 % 7).to_i64() + 2
+        for _ in 0..1600u64 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let v = (state / 65536 % 2001).to_i64() - 1000
+            slow = slow + (v - slow) / smooth
+            pcm.push((slow * loud).to_i16())
+        }
+        if t % 9 == 8 { for i in pcm.len() - 1200..pcm.len() { pcm[i] = pcm[i] / 100 } }
+    }
+    pcm
+}
+
+fn joined(a: [i16], b: [i16]) -> Vec<i16> {
+    let out = a.to_vec()
+    for v in b { out.push(v) }
+    out
+}
+
+test "the same sound has no changes" { assert videodiff.sound.compare(babble(1, 60), babble(1, 60)).changes.is_empty() }
+
+test "a cut that isn't a whole number of steps is found to the sample" {
+    let old = babble(1, 200)
+    let new = joined(old[0..100_123], old[105_678..old.len()])
+    let found = videodiff.sound.compare(old, new).changes
+    assert found.len() == 1
+    assert found[0].what == .Removed && found[0].old_to - found[0].old_from == 5555
+    assert found[0].old_from + 400 > 100_123 && found[0].old_from < 100_123 + 400
+    let back = videodiff.sound.compare(new, old).changes
+    assert back.len() == 1
+    assert back[0].what == .Added && back[0].new_to - back[0].new_from == 5555
+}
+
+test "very short sounds work" {
+    for size in [1u64, 100, 400, 2000] { assert videodiff.sound.compare(babble(1, 2)[0..size], babble(1, 2)[0..size]).changes.is_empty() }
+}
+
+test "sound changes read like picture changes" {
+    let at = videodiff.sound.Change { what: .Removed, old_from: 16000, old_to: 40000, new_from: 16000, new_to: 16000, slack: 8000, level: 0, times: 1 }
+    let quiet = videodiff.sound.Change { what: .Quieter, old_from: 80000, old_to: 96000, new_from: 56000, new_to: 72000, slack: 0, level: -15, times: 1 }
+    let lines = videodiff.sound_report.text(videodiff.sound.Result { changes: [at, quiet], rough: false }).lines()
+    assert lines[0] == "removed  old 0:00:01.000 to 0:00:02.500 (1.50 seconds, give or take 0.50 seconds), cut is at 0:00:01.000 in new"
+    assert lines[1] == "quieter  new 0:00:03.500 to 0:00:04.500 (1.00 seconds), by about 8 dB, old 0:00:05.000 to 0:00:06.000"
+    assert lines[2] == "2 changes"
+}

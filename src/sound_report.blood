@@ -32,13 +32,14 @@ fn text_line(c: videodiff.sound.Change) -> str {
     }
 }
 
-pub fn text(changes: Vec<videodiff.sound.Change>) -> str {
+pub fn text(found: videodiff.sound.Result) -> str {
     let out = ""
-    for c in changes {
+    for c in found.changes {
         out.push(text_line(c))
         out.push("\n")
     }
-    out.push(if changes.is_empty() { "no changes found" } else { videodiff.report.count(changes.len(), "change") })
+    if !found.changes.is_empty() { out.push(videodiff.report.count(found.changes.len(), "change")) }
+    else { out.push(if found.rough { "no big changes found" } else { "no changes found" }) }
     out.push("\n")
     out
 }

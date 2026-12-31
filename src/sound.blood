@@ -276,11 +276,12 @@ fn find(rows: Rows) -> Result {
         briefs.add(size(brief[i]))
         lastings.add(size(lasting[i]))
     }
-    // Three moments in four are quieter than this in a pair that was only encoded again, and it grows with processing.
+    // Processing like automatic leveling changes every moment a little, so the limits rise with what three moments in four
+    // stay under. They stop rising where only a different recording could be the cause.
     let limits = Limits {
-        shape: std.num.max(8i64, 6 + shapes.at(3, 4) * 2),
-        brief: std.num.max(10i64, 8 + briefs.at(3, 4) * 3),
-        lasting: std.num.max(6i64, 5 + lastings.at(3, 4) * 3),
+        shape: std.num.clamp(6 + shapes.at(3, 4) * 2, 8i64, 14i64),
+        brief: std.num.clamp(8 + briefs.at(3, 4) * 3, 10i64, 26i64),
+        lasting: std.num.clamp(5 + lastings.at(3, 4) * 3, 6i64, 20i64),
     }
     let out: Vec<Change> = []
     let parts: Vec<u32> = []
