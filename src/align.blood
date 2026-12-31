@@ -19,8 +19,8 @@ const JUMP: i64 = 10368
 // How much better a detour (frames added, then as many removed, or the other way round) must match than going straight on.
 // Heavy compression makes slow motion lag a frame behind, which looks like a small detour.
 const DETOUR: u64 = 165888
-// Tiles further apart than this, 4 gray levels, count as changed.
-const TILE: u32 = 48
+// Tiles more than this many gray levels apart count as changed.
+const TILE: u64 = 4
 const NEVER: i64 = 1_000_000_000_000_000
 const FAR: u64 = 1_000_000_000_000
 const REMOVED: u32 = 0x8000_0000
@@ -72,14 +72,27 @@ fn frame_cost(old: Track, new: Track, a: u64, b: u64) -> u64 {
     std.num.min(d, FRAME_MAX)
 }
 
+// How many tiles changed by more than TILE. A whole picture that got brighter or darker by the same amount doesn't count,
+// so each frame is measured against the middle one of its tiles' changes.
 fn changed_tiles(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
     let n: u64 = 0
-    for i in 0..len * TILES {
-        let x = old.tiles[a * TILES + i].to_u32()
-        let y = new.tiles[b * TILES + i].to_u32()
-        if (if x > y { x - y } else { y - x }) > TILE { n += 1 }
+    for k in 0..len {
+        // Whole gray levels, from 255 darker to 255 brighter.
+        let seen: [u16; 511] = [0; 511]
+        for i in 0..TILES { seen[level_shift(old, new, a + k, b + k, i)] += 1 }
+        let middle: u64 = 0
+        let below = seen[0].to_u64()
+        while below * 2 < TILES {
+            middle += 1
+            below += seen[middle].to_u64()
+        }
+        for level in 0..511u64 { if (if level > middle { level - middle } else { middle - level }) > TILE { n += seen[level].to_u64() } }
     }
     n
+}
+
+fn level_shift(old: Track, new: Track, a: u64, b: u64, tile: u64) -> u64 {
+    (new.tiles[b * TILES + tile].to_u64() + 3060 - old.tiles[a * TILES + tile].to_u64()) / 12
 }
 
 fn window_cost(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
@@ -332,12 +345,23 @@ fn drop_detour(old: Track, new: Track, mut out: Vec<Run>) -> bool {
     let b = if drop_first { first.b } else if first.kind == .Added { mid.b - short } else { mid.b }
     let straight = total(old, new, a, b, std.num.min(mid.len + short, std.num.min(old.frames - a, new.frames - b)))
     let detour = total(old, new, mid.a, mid.b, mid.len)
+    if straight < detour + DETOUR + short * FRAME_MAX { return cancel(mut out, a, b, short) }
     // A big graphic that moved in time can match better on a detour, but then the footage around it doesn't.
     // So the detour also goes if staying put leaves clearly less of the picture changed, by more than a quarter.
     let across = mid.a + b - a
     let fits = across + mid.len <= new.frames
     let steadier = fits && changed_tiles(old, new, mid.a, across, mid.len) * 4 < changed_tiles(old, new, mid.a, mid.b, mid.len) * 3
-    if straight >= detour + DETOUR + short * FRAME_MAX && !steadier { return false }
+    if !steadier { return false }
+    cancel(mut out, a, b, short)
+}
+
+// Replaces the last three runs with footage that lines up from (a, b), and whatever is left of the longer jump.
+fn cancel(mut out: Vec<Run>, a: u64, b: u64, short: u64) -> bool {
+    let n = out.len()
+    let first = out[n - 3]
+    let mid = out[n - 2]
+    let last = out[n - 1]
+    let drop_first = first.len == short
     out.truncate(n - 3)
     if !drop_first { out.push(Run { len: first.len - short, ..first }) }
     let len = mid.len + short

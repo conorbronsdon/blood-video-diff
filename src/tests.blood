@@ -105,6 +105,30 @@ test "a cut and an insert are still found when the whole picture got brighter" {
     assert pieces(videodiff.align.runs(old, new)) == "same 0 0 20;removed 20 20 10;same 30 20 120;added 150 140 10;same 150 150 50;"
 }
 
+test "a graphic that starts later isn't a cut when the whole picture got brighter" {
+    let new = with_panel(50)
+    for i in 0..new.tiles.len() { new.tiles[i] += 72 }
+    assert pieces(videodiff.align.runs(with_panel(40), new)) == "same 0 0 200;"
+}
+
+// A background that flickers between two levels, with something moving over the left third.
+fn flicker(i: u64, lift: u8) -> Vec<u8> {
+    let px = dimmed(i, lift)
+    for at in 0..px.len() { if at % videodiff.align.WIDTH >= 32 { px[at] = (if i % 2 == 0 { 100u8 } else { 105 }) + lift } }
+    px
+}
+
+test "a cut and an insert are still found over a flickering background that got brighter" {
+    let old = videodiff.align.Track.new()
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        old.push(flicker(i, 0))
+        if i == 160 { new.push(flicker(501, 5)) }
+        if i != 40 { new.push(flicker(i, 5)) }
+    }
+    assert pieces(videodiff.align.runs(old, new)) == "same 0 0 40;removed 40 40 1;same 41 40 119;added 160 159 1;same 160 160 40;"
+}
+
 test "a cut and an insert are still found in a faint flicker" {
     let old = videodiff.align.Track.new()
     let new = videodiff.align.Track.new()
