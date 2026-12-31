@@ -44,11 +44,11 @@ This is an early version. If it gets yours wrong, please [open an issue](https:/
 
 ### On real cuts
 
-We compared four versions of one finished 56-minute interview, in three pairs. It has camera switches, captions and animated graphics, and most of the edits were to the graphics. Then we checked the results against the full-size video, separately from the tool.
+We compared four versions of one finished 56-minute interview, in three pairs. It has camera switches, captions and animated graphics. Then we checked the results against the full-size video, separately from the tool.
 
-- **Changes it listed:** all 349 were real differences.
-- **Trims:** it found the three we know of, which were 1, 5 and 2 frames long.
-- **Moments it called unchanged:** we checked 600 at random. In 13 the pictures visibly differed, almost always inside a small graphic. Most were drifting sparks, but a few were captions that had moved or changed a moment earlier or later.
+- **Changes it listed:** all 349 were real differences, though some were too faint to matter.
+- **Footage cut or added:** it found all three edits we know of: 1 frame cut, 5 frames cut and 2 frames added.
+- **Moments it called unchanged:** we checked 600 at random. In 13 the pictures visibly differed, always inside a graphic. Most were drifting sparks, but a few were captions that had moved or changed a moment earlier or later.
 
 The first run also reported two cuts that never happened, where a graphic had changed timing. That is fixed, and the numbers above are from after the fix.
 
