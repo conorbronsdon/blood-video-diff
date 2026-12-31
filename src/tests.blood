@@ -105,6 +105,18 @@ test "a cut and an insert are still found when the whole picture got brighter" {
     assert pieces(videodiff.align.runs(old, new)) == "same 0 0 20;removed 20 20 10;same 30 20 120;added 150 140 10;same 150 150 50;"
 }
 
+test "a cut and an insert are still found in a faint flicker" {
+    let old = videodiff.align.Track.new()
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        old.push(Vec.filled(videodiff.align.PIXELS, if i % 2 == 0 { 100u8 } else { 104 }))
+        let shown = if i >= 40 && i < 160 { i + 1 } else { i }
+        new.push(Vec.filled(videodiff.align.PIXELS, if shown % 2 == 0 { 100u8 } else { 104 }))
+    }
+    let found = pieces(videodiff.align.runs(old, new))
+    assert found.contains("removed") && found.contains("added")
+}
+
 test "a detour in several steps goes entirely" {
     let detour: Vec<videodiff.align.Run> = []
     for (kind, a, b, len) in [
