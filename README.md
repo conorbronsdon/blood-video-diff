@@ -39,6 +39,8 @@ It runs on your computer and sends nothing anywhere.
 
 ## How well it works
 
+This is an early version. We tested it on made-up edits, not yet on two real cuts of a finished video, which also have camera switches, captions and graphics. If it gets yours wrong, please [open an issue](https://github.com/conorbronsdon/blood-video-diff/issues).
+
 We cut random pieces of 3 to 20 frames from 4.5 minutes of real footage of two people's faces at 12 frames per second, then compressed the result harder.
 
 | Cuts | Flagged within half a second | Flags at nothing |
