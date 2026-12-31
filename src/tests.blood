@@ -9,15 +9,24 @@ fn frame(seed: u64) -> Vec<u8> {
     px
 }
 
+// The same blocks with half the contrast, `lift` levels brighter.
+fn dimmed(seed: u64, lift: u8) -> Vec<u8> {
+    let px = frame(seed)
+    for i in 0..px.len() { px[i] = px[i] / 2 + lift }
+    px
+}
+
 fn track(seeds: Vec<u64>) -> videodiff.align.Track {
     let t = videodiff.align.Track.new()
     for s in seeds { t.push(frame(s)) }
     t
 }
 
-fn show(old: Vec<u64>, new: Vec<u64>) -> str {
+fn show(old: Vec<u64>, new: Vec<u64>) -> str { pieces(videodiff.align.runs(track(old), track(new))) }
+
+fn pieces(runs: Vec<videodiff.align.Run>) -> str {
     let out = ""
-    for r in videodiff.align.runs(track(old), track(new)) {
+    for r in runs {
         let word = match r.kind { .Same => "same", .Removed => "removed", .Added => "added" }
         out.push("$word ${r.a} ${r.b} ${r.len};")
     }
@@ -59,6 +68,108 @@ test "a cut and an insert of the same length don't cancel out" {
     let new = without(200, 40, 49)
     for i in 0..10u64 { new.push(500 + i) }
     assert show(upto(200), new) == "same 0 0 40;removed 40 40 10;same 50 40 150;added 200 190 10;"
+}
+
+// Footage that differs a little in every frame, with an animated panel over a fifth of it from frame `start` to 110.
+fn with_panel(start: u64) -> videodiff.align.Track {
+    let t = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        let px: Vec<u8> = []
+        let panel = frame(i + 1000 - start)
+        let scene = frame(i)
+        for y in 0..videodiff.align.HEIGHT {
+            for x in 0..videodiff.align.WIDTH {
+                let at = y * videodiff.align.WIDTH + x
+                if i >= start && i < 110 && x < 40 && y < 27 { px.push(panel[at]) }
+                else { px.push(90 + scene[at] / 16) }
+            }
+        }
+        t.push(px)
+    }
+    t
+}
+
+test "a graphic that starts later isn't a cut" {
+    assert pieces(videodiff.align.runs(with_panel(40), with_panel(50))) == "same 0 0 200;"
+    assert pieces(videodiff.align.runs(with_panel(50), with_panel(40))) == "same 0 0 200;"
+}
+
+test "a cut and an insert are still found when the whole picture got brighter" {
+    let old = videodiff.align.Track.new()
+    for i in 0..200u64 { old.push(dimmed(i, 0)) }
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        if i == 150 { for extra in 500..510u64 { new.push(dimmed(extra, 6)) } }
+        if i < 20 || i >= 30 { new.push(dimmed(i, 6)) }
+    }
+    assert pieces(videodiff.align.runs(old, new)) == "same 0 0 20;removed 20 20 10;same 30 20 120;added 150 140 10;same 150 150 50;"
+}
+
+test "a graphic that starts later isn't a cut when the whole picture got brighter" {
+    let new = with_panel(50)
+    for i in 0..new.tiles.len() { new.tiles[i] += 72 }
+    assert pieces(videodiff.align.runs(with_panel(40), new)) == "same 0 0 200;"
+}
+
+// A background that flickers between two levels, with something moving over the left third.
+fn flicker(i: u64, lift: u8) -> Vec<u8> {
+    let px = dimmed(i, lift)
+    for at in 0..px.len() { if at % videodiff.align.WIDTH >= 32 { px[at] = (if i % 2 == 0 { 100u8 } else { 105 }) + lift } }
+    px
+}
+
+test "a cut and an insert are still found over a flickering background that got brighter" {
+    let old = videodiff.align.Track.new()
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        old.push(flicker(i, 0))
+        if i == 160 { new.push(flicker(501, 5)) }
+        if i != 40 { new.push(flicker(i, 5)) }
+    }
+    assert pieces(videodiff.align.runs(old, new)) == "same 0 0 40;removed 40 40 1;same 41 40 119;added 160 159 1;same 160 160 40;"
+}
+
+// An even background that alternates between two levels, under a graphic on the left third that keeps its own time.
+fn under_graphic(scene: u64, time: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for _ in 0..videodiff.align.HEIGHT {
+        for x in 0..videodiff.align.WIDTH {
+            px.push(if x < 32 { (60 + time * 6 % 120).to_u8() } else if scene % 2 == 0 { 100 } else { 104 })
+        }
+    }
+    px
+}
+
+test "a cut and an insert are still found under a graphic that stays in place" {
+    let old = videodiff.align.Track.new()
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        old.push(under_graphic(i, i))
+        new.push(under_graphic(if i >= 40 && i < 160 { i + 1 } else { i }, i))
+    }
+    let found = pieces(videodiff.align.runs(old, new))
+    assert found.contains("removed") && found.contains("added")
+}
+
+test "a cut and an insert are still found in a faint flicker" {
+    let old = videodiff.align.Track.new()
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        old.push(Vec.filled(videodiff.align.PIXELS, if i % 2 == 0 { 100u8 } else { 104 }))
+        let shown = if i >= 40 && i < 160 { i + 1 } else { i }
+        new.push(Vec.filled(videodiff.align.PIXELS, if shown % 2 == 0 { 100u8 } else { 104 }))
+    }
+    let found = pieces(videodiff.align.runs(old, new))
+    assert found.contains("removed") && found.contains("added")
+}
+
+test "a detour in several steps goes entirely" {
+    let detour: Vec<videodiff.align.Run> = []
+    for (kind, a, b, len) in [
+        (videodiff.align.Kind.Same, 0u64, 0u64, 20u64), (.Added, 20, 20, 17), (.Same, 20, 37, 12), (.Added, 32, 49, 22),
+        (.Same, 32, 71, 9), (.Removed, 41, 80, 39), (.Same, 80, 80, 20),
+    ] { detour.push(videodiff.align.Run { kind: kind, a: a, b: b, len: len, slack: 0 }) }
+    assert pieces(videodiff.align.straighten(track(upto(100)), track(upto(100)), detour)) == "same 0 0 100;"
 }
 
 test "very short videos work" {

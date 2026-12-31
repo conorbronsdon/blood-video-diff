@@ -36,12 +36,27 @@ It runs on your computer and sends nothing anywhere.
 - **Exact cut points in still shots.** When neighboring frames look alike, the report says how far off a cut could be, such as "give or take 16 frames". A cut of a few frames can be missed there.
 - **Different frame rates.** Both videos are compared at the slower rate, which can flag a few extra changes.
 - **Moved footage.** It shows up as one removal and one addition.
+- **Large graphics that changed timing.** If one slips out of time twice in the same shot, it can be reported as a cut and an addition, though the footage never moved.
 
 ## How well it works
 
-This is an early version. We tested it on made-up edits, not yet on two real cuts of a finished video, which also have camera switches, captions and graphics. If it gets yours wrong, please [open an issue](https://github.com/conorbronsdon/blood-video-diff/issues).
+This is an early version. If it gets yours wrong, please [open an issue](https://github.com/conorbronsdon/blood-video-diff/issues).
 
-We cut random pieces of 3 to 20 frames from 4.5 minutes of real footage of two people's faces at 12 frames per second, then compressed the result harder.
+### On real cuts
+
+We compared four versions of one finished 56-minute interview, in three pairs. It has camera switches, captions and animated graphics. Then we checked the results against the full-size video, separately from the tool.
+
+- **Changes it listed:** all 349 were real differences, though some were too faint to matter.
+- **Footage cut or added:** it found all three edits we know of: 1 frame cut, 5 frames cut and 2 frames added.
+- **Moments it called unchanged:** we checked 600 at random. In 13 the pictures visibly differed, always inside a graphic. Most were drifting sparks, but a few were captions that had moved or changed a moment earlier or later.
+
+The first run also reported two cuts that never happened, where a graphic had changed timing. That is fixed, and the numbers above are from after the fix.
+
+Each pair took 6 to 7 minutes at 1280x720 and 24 frames per second, on 5 cores.
+
+### On made-up cuts
+
+We ran this before the fix above. We cut random pieces of 3 to 20 frames from 4.5 minutes of real footage of two people's faces at 12 frames per second, then compressed the result harder.
 
 | Cuts | Flagged within half a second | Flags at nothing |
 | ---: | ---: | ---: |
