@@ -9,6 +9,13 @@ fn frame(seed: u64) -> Vec<u8> {
     px
 }
 
+// The same blocks with half the contrast, `lift` levels brighter.
+fn dimmed(seed: u64, lift: u8) -> Vec<u8> {
+    let px = frame(seed)
+    for i in 0..px.len() { px[i] = px[i] / 2 + lift }
+    px
+}
+
 fn track(seeds: Vec<u64>) -> videodiff.align.Track {
     let t = videodiff.align.Track.new()
     for s in seeds { t.push(frame(s)) }
@@ -85,6 +92,17 @@ fn with_panel(start: u64) -> videodiff.align.Track {
 test "a graphic that starts later isn't a cut" {
     assert pieces(videodiff.align.runs(with_panel(40), with_panel(50))) == "same 0 0 200;"
     assert pieces(videodiff.align.runs(with_panel(50), with_panel(40))) == "same 0 0 200;"
+}
+
+test "a cut and an insert are still found when the whole picture got brighter" {
+    let old = videodiff.align.Track.new()
+    for i in 0..200u64 { old.push(dimmed(i, 0)) }
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        if i == 150 { for extra in 500..510u64 { new.push(dimmed(extra, 6)) } }
+        if i < 20 || i >= 30 { new.push(dimmed(i, 6)) }
+    }
+    assert pieces(videodiff.align.runs(old, new)) == "same 0 0 20;removed 20 20 10;same 30 20 120;added 150 140 10;same 150 150 50;"
 }
 
 test "a detour in several steps goes entirely" {

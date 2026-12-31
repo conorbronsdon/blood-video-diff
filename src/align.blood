@@ -333,11 +333,11 @@ fn drop_detour(old: Track, new: Track, mut out: Vec<Run>) -> bool {
     let straight = total(old, new, a, b, std.num.min(mid.len + short, std.num.min(old.frames - a, new.frames - b)))
     let detour = total(old, new, mid.a, mid.b, mid.len)
     // A big graphic that moved in time can match better on a detour, but then the footage around it doesn't.
-    // So the detour must also leave less of the picture changed.
+    // So the detour also goes if staying put leaves clearly less of the picture changed, by a quarter or more.
     let across = mid.a + b - a
     let fits = across + mid.len <= new.frames
-    let calmer = !fits || changed_tiles(old, new, mid.a, mid.b, mid.len) < changed_tiles(old, new, mid.a, across, mid.len)
-    if straight >= detour + DETOUR + short * FRAME_MAX && calmer { return false }
+    let steadier = fits && changed_tiles(old, new, mid.a, across, mid.len) * 4 <= changed_tiles(old, new, mid.a, mid.b, mid.len) * 3
+    if straight >= detour + DETOUR + short * FRAME_MAX && !steadier { return false }
     out.truncate(n - 3)
     if !drop_first { out.push(Run { len: first.len - short, ..first }) }
     let len = mid.len + short
