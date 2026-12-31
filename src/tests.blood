@@ -129,6 +129,28 @@ test "a cut and an insert are still found over a flickering background that got 
     assert pieces(videodiff.align.runs(old, new)) == "same 0 0 40;removed 40 40 1;same 41 40 119;added 160 159 1;same 160 160 40;"
 }
 
+// An even background that alternates between two levels, under a graphic on the left third that keeps its own time.
+fn under_graphic(scene: u64, time: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for _ in 0..videodiff.align.HEIGHT {
+        for x in 0..videodiff.align.WIDTH {
+            px.push(if x < 32 { (60 + time * 6 % 120).to_u8() } else if scene % 2 == 0 { 100 } else { 104 })
+        }
+    }
+    px
+}
+
+test "a cut and an insert are still found under a graphic that stays in place" {
+    let old = videodiff.align.Track.new()
+    let new = videodiff.align.Track.new()
+    for i in 0..200u64 {
+        old.push(under_graphic(i, i))
+        new.push(under_graphic(if i >= 40 && i < 160 { i + 1 } else { i }, i))
+    }
+    let found = pieces(videodiff.align.runs(old, new))
+    assert found.contains("removed") && found.contains("added")
+}
+
 test "a cut and an insert are still found in a faint flicker" {
     let old = videodiff.align.Track.new()
     let new = videodiff.align.Track.new()

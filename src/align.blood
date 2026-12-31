@@ -20,7 +20,7 @@ const JUMP: i64 = 10368
 // Heavy compression makes slow motion lag a frame behind, which looks like a small detour.
 const DETOUR: u64 = 165888
 // Tiles more than this many gray levels apart count as changed.
-const TILE: u64 = 4
+const TILE: u64 = 2
 const NEVER: i64 = 1_000_000_000_000_000
 const FAR: u64 = 1_000_000_000_000
 const REMOVED: u32 = 0x8000_0000
@@ -72,22 +72,20 @@ fn frame_cost(old: Track, new: Track, a: u64, b: u64) -> u64 {
     std.num.min(d, FRAME_MAX)
 }
 
-// How many tiles changed by more than TILE. A whole picture that got brighter or darker by the same amount doesn't count,
-// so each frame is measured against the middle one of its tiles' changes.
+// How many tiles changed by more than TILE. A version that is brighter or darker throughout doesn't count as changed,
+// so tiles are measured against the middle one of all the changes. Flicker isn't the same in every frame, so it does count.
 fn changed_tiles(old: Track, new: Track, a: u64, b: u64, len: u64) -> u64 {
-    let n: u64 = 0
-    for k in 0..len {
-        // Whole gray levels, from 255 darker to 255 brighter.
-        let seen: [u16; 511] = [0; 511]
-        for i in 0..TILES { seen[level_shift(old, new, a + k, b + k, i)] += 1 }
-        let middle: u64 = 0
-        let below = seen[0].to_u64()
-        while below * 2 < TILES {
-            middle += 1
-            below += seen[middle].to_u64()
-        }
-        for level in 0..511u64 { if (if level > middle { level - middle } else { middle - level }) > TILE { n += seen[level].to_u64() } }
+    // Whole gray levels, from 255 darker to 255 brighter.
+    let seen: [u64; 511] = [0; 511]
+    for k in 0..len { for i in 0..TILES { seen[level_shift(old, new, a + k, b + k, i)] += 1 } }
+    let middle: u64 = 0
+    let below = seen[0]
+    while below * 2 < len * TILES {
+        middle += 1
+        below += seen[middle]
     }
+    let n: u64 = 0
+    for level in 0..511u64 { if (if level > middle { level - middle } else { middle - level }) > TILE { n += seen[level] } }
     n
 }
 
