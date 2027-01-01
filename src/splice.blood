@@ -88,7 +88,8 @@ fn anchors(old: [i16], new: [i16], from: u64, to: u64, rough: i64) -> Vec<Anchor
         let share = std.num.max((end - p) / PLACES, WINDOW)
         for k in 0..PLACES { if p + (k + 1) * share <= end { places.push(loudest(old, p + k * share, p + (k + 1) * share)) } }
         let fit = if seen.is_empty() { best_fit(old, new, places, rough, NEAR) } else { best_fit(old, new, places, last, 32) }
-        if !seen.is_empty() && fit.like < 0.9f32 {
+        // Heavy compression makes every place fit less well, so only a drop from the last one means the place was lost.
+        if !seen.is_empty() && fit.like < seen[seen.len() - 1].like - 0.1f32 {
             let wide = best_fit(old, new, places, rough, NEAR)
             if wide.like > fit.like + 0.05f32 { fit = wide }
         }
