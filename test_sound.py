@@ -162,6 +162,13 @@ class Sound(unittest.TestCase):
         out = self.run_diff(old, new).stdout.splitlines()
         self.assertRegex(out[0], r"^removed  old 0:00:1\d\.\d{3} to 0:00:1\d\.\d{3} \(0\.80 seconds, give or take 1\.\d\d seconds\), cut is at 0:00:1\d\.\d{3} in new$")
         self.assertEqual("1 change", out[1])
+        (cut,) = self.changes(new, old)
+        start, end = cut["old_ms"]
+        self.assertEqual(800, end - start)
+        self.assertEqual([start, start], cut["new_ms"])
+        self.assertGreaterEqual(start, 9950)
+        self.assertLessEqual(end, 12050)
+        self.assertAlmostEqual(1200, cut["slack_ms"], delta=100)
 
     def test_trimmed_ends(self):
         self.assertChanges([("removed", 0, 3.21, 0, 0), ("removed", 36.6, 40, 33.39, 33.39)], self.changes(self.save("trim.mp3", self.talk[at(3.21):at(36.6)])))
@@ -211,7 +218,10 @@ class Sound(unittest.TestCase):
             with self.subTest(size=size):
                 clip = self.save("clip.wav", self.talk[:at(size)])
                 self.assertEqual([], self.changes(clip, clip))
-                self.assertNotEqual([], self.changes(clip))
+                # A clip too short to place is one change over everything, so either way the missing part is covered.
+                found = self.changes(clip)
+                covered = sum(c["old_ms"][1] - c["old_ms"][0] for c in found)
+                self.assertGreater(covered / 1000, 39.93 - size, found)
 
     def test_a_different_recording_isnt_the_same(self):
         for size in (40, 75):

@@ -62,13 +62,13 @@ With `--sound`, times are in milliseconds (`old_ms`, `new_ms`) in place of frame
 
 With `--sound`:
 
-- **Quiet sounds under louder ones.** Low thumps under someone talking are the weak spot. So are changes more than 40 dB below the loudest parts, such as different room noise in a pause.
+- **Quiet sounds under louder ones.** Low thumps under someone talking are easy to miss. So are changes more than 40 dB below the loudest parts, such as different room noise in a pause.
 - **Very short changes.** Dropouts under 0.05 seconds and clicks under 0.01 seconds often go unlisted. At the very start or end of a file, added or missing sound under 0.06 seconds is never listed, because saving as MP3 or AAC adds about that much.
-- **Small level changes.** Under about 3 dB is never listed, and the smallest we tested was 4 dB.
+- **Small level changes.** Under about 3 dB is never listed. In files that also went through a compressor, changes of 4 to 7 dB are often missed.
 - **Anything done to the whole file.** An overall change in loudness, tone or compression isn't listed.
 - **Left and right.** Both channels are mixed into one first, so a change in only one of them is fainter, and a swap isn't seen.
 - **High pitches.** Nothing above about 6 kHz is compared, because small files often drop it.
-- **Automatic loudness tools.** Ones that keep turning the level up and down can add false "louder" and "quieter" lines, or raise the limit so small changes are missed. When the files differ all the way through, it says so, and an empty list reads "no big changes found", still with exit status 0.
+- **Automatic loudness tools.** Ones that keep turning the level up and down can add false "louder" and "quieter" lines, or raise the limit so small changes are missed. When a tool like that changed the whole file, it says so, and an empty list reads "no big changes found" with exit status 0. A different recording is still listed as changed, with exit status 1.
 - **Changed speed or pitch.** A version that was sped up, slowed down or retuned won't line up.
 - **Exact cut points in pauses.** One stretch of quiet is like another, so the report says how far off a cut could be.
 
@@ -109,28 +109,28 @@ The footage is from [intel-iot-devkit/sample-videos](https://github.com/intel-io
 
 This hasn't been tried on real recordings yet. We made speech with FFmpeg's built-in voices, some of it with music underneath, edited it at random, then saved both versions as MP3, AAC, Opus, Vorbis or FLAC. Some new versions also got a level change, tone change or compressor.
 
-The limits were set on 25 other pairs. These results are from 37 pairs made afterwards with different voices, words, music and edits, nearly 4 hours in all:
+These results are from 39 pairs, 6 hours in all, made after the code was final. They use different voices, words, music and edits from the ones we set the limits on, except that one limit, for changes under 0.05 seconds, came from an earlier hour-long pair with the same voices.
 
 | Edit | Made | Listed correctly | Listed under another name | Missed |
 | --- | ---: | ---: | ---: | ---: |
-| Cut, 0.08 to 40 seconds | 48 | 48 | 0 | 0 |
-| Insert, 0.08 to 120 seconds | 45 | 45 | 0 | 0 |
-| Mute | 56 | 56 | 0 | 0 |
-| Other words, same length | 46 | 46 | 0 | 0 |
-| Other music under the voice | 12 | 12 | 0 | 0 |
-| Louder, by 4 to 6 dB | 42 | 36 | 3 | 3 |
-| Quieter, by 4 to 12 dB | 42 | 37 | 4 | 1 |
-| Added knock, beep or hiss | 50 | 40 | 1 | 9 |
+| Cut | 67 | 67 | 0 | 0 |
+| Insert, up to 2 minutes | 59 | 59 | 0 | 0 |
+| Mute | 61 | 60 | 1 | 0 |
+| Other words, same length | 61 | 59 | 2 | 0 |
+| Other music under the voice | 7 | 7 | 0 | 0 |
+| Louder, by 4 to 6 dB | 50 | 39 | 2 | 9 |
+| Quieter, by 4 to 12 dB | 69 | 43 | 17 | 9 |
+| Added knock, beep or hiss | 62 | 50 | 2 | 10 |
 
-- **Lines at nothing:** none in those pairs. In 24 more pairs with no edits there were 4, all where an automatic loudness tool had turned the level down at the start or end.
-- **Missed sounds:** eight of the nine were low knocks, and one was a hiss. All were at least 9 dB quieter than the voice at that moment. While setting the limits we also saw it miss a knock only 5 dB quieter.
-- **Several lines for one edit:** five edits were listed as two to five lines each.
-- **Missed level changes:** all four were in files that also went through a compressor, which evens out level changes.
-- **Edits that aren't a round length:** 12 of the 37 pairs had 12 to 18 edits each, starting and ending on video frames at 24, 25, 29.97 or 30 frames per second. No false lines built up after them.
+- **Lines at nothing:** none in those pairs. In 24 more pairs with no edits there were 7, all from automatic loudness tools.
+- **Level changes** are the weak spot. Of the 18 missed, 15 were in files that also went through a compressor, which evens out level changes. Most of those with another name were listed as "changed".
+- **Missed sounds:** eight of the ten were low knocks. All were at least 8 dB quieter than the voice at that moment. While setting the limits we also saw it miss one only 2 dB quieter.
+- **What counts as correct:** a cut or insert has to have the right length to 0.1 seconds. For the rest, a line with the right name has to overlap the edit. In the 36 shorter pairs, 12 of those lines covered less than half of it, mostly for added sounds.
+- **Edits that aren't a round length:** 12 of the pairs had 12 to 20 edits each, starting and ending on video frames at 24, 25, 29.97 or 30 frames per second. No false lines built up after them.
 
-On the 25 edited pairs used to set the limits, 187 of 191 edits were listed correctly, with no lines at nothing. On the 24 unedited pairs used for that there were 11, again all from automatic loudness tools.
+On the 25 edited pairs used to set the limits, 183 of 191 edits were listed correctly, with no lines at nothing. On the 24 unedited ones there were 26, all in two files from automatic loudness tools.
 
-An hour-long pair took just under a minute on 2 cores of a busy computer and 269 MB of memory, not counting FFmpeg's own. Longer recordings need more, because both are held in memory. `eval_sound.py` makes the same recordings again and repeats the test. It needs an FFmpeg with the flite voices.
+Hour-long pairs took just over a minute on 2 cores of a busy computer and 276 MB of memory, not counting FFmpeg's own. Longer recordings need more, because both are held in memory. `eval_sound.py` makes recordings like these and repeats the test. It needs an FFmpeg with the flite voices.
 
 ## Check a change
 
