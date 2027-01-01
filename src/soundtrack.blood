@@ -22,9 +22,10 @@ const DEPTH: u8 = 100
 
 pub struct Track { frames: u64, shape: Vec<u8> }
 
-// Keeps only how each frame's bands compare with each other and with the recording's average, so neither a level change
-// nor a different tone setting looks like different sound.
-pub fn Track.new(pcm: [i16]) -> Track {
+// Levels before they're turned into shapes, with the average of each band over the `voiced` frames that aren't quiet.
+struct Levels { frames: u64, bands: Vec<u8>, average: [i64; 12], voiced: u64 }
+
+fn read(pcm: [i16]) -> Levels {
     let meter = videodiff.spectrum.Meter.new(WINDOW, [6, 13, 19, 27, 36, 47, 63, 83, 109, 144, 192, 256, 352])
     let levels: Vec<u8> = []
     let frames = (pcm.len() + HOP - 1) / HOP
@@ -32,25 +33,45 @@ pub fn Track.new(pcm: [i16]) -> Track {
     let top = loud(levels)
     let floor = if top > DEPTH { top - DEPTH } else { 0 }
     let sum: [u64; 12] = [0; 12]
-    let n: u64 = 1
+    let n: u64 = 0
     for f in 0..frames {
         for b in 0..BANDS { levels[f * BANDS + b] = std.num.max(levels[f * BANDS + b], floor) }
         if peak(levels[f * BANDS..(f + 1) * BANDS]).to_u64() < floor.to_u64() + DEPTH.to_u64() / 2 { continue }
         for b in 0..BANDS { sum[b] = sum[b] + levels[f * BANDS + b].to_u64() }
         n += 1
     }
-    let usual: [i64; 12] = [0; 12]
-    for b in 0..BANDS { usual[b] = (sum[b] / n).to_i64() }
+    let average: [i64; 12] = [0; 12]
+    for b in 0..BANDS { average[b] = (sum[b] / std.num.max(n, 1u64)).to_i64() }
+    Levels { frames: frames, bands: move levels, average: average, voiced: n }
+}
+
+// How many frames it takes for averages to say something about the recording and not only about what's in it. One minute.
+const ENOUGH: u64 = 3000
+
+// Keeps only how each frame's bands compare with each other, so a level change doesn't look like different sound. Tone
+// settings are taken out of the new recording by comparing averages, but less so the shorter either recording is.
+pub fn tracks(old: [i16], new: [i16]) -> (Track, Track) {
+    let a = read(old)
+    let b = read(new)
+    let trust = std.num.min(std.num.min(a.voiced, b.voiced), ENOUGH).to_i64()
+    let none: [i64; 12] = [0; 12]
+    let tone: [i64; 12] = [0; 12]
+    for i in 0..BANDS { tone[i] = (b.average[i] - a.average[i]) * trust / ENOUGH.to_i64() }
+    (shape(move a, none), shape(move b, tone))
+}
+
+fn shape(move l: Levels, tone: [i64; 12]) -> Track {
+    let Levels { frames, bands, .. } = move l
     for f in 0..frames {
         let all: i64 = 0
-        for b in 0..BANDS { all = all + levels[f * BANDS + b].to_i64() - usual[b] }
+        for b in 0..BANDS { all = all + bands[f * BANDS + b].to_i64() - tone[b] }
         let middle = all / BANDS.to_i64()
         for b in 0..BANDS {
             let at = f * BANDS + b
-            levels[at] = std.num.clamp(levels[at].to_i64() - usual[b] - middle + 128, 0i64, 255i64).to_u8()
+            bands[at] = std.num.clamp(bands[at].to_i64() - tone[b] - middle + 128, 0i64, 255i64).to_u8()
         }
     }
-    Track { frames: frames, shape: move levels }
+    Track { frames: frames, shape: move bands }
 }
 
 fn peak(levels: [u8]) -> u8 {

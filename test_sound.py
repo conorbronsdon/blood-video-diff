@@ -166,6 +166,23 @@ class Sound(unittest.TestCase):
     def test_trimmed_ends(self):
         self.assertChanges([("removed", 0, 3.21, 0, 0), ("removed", 36.6, 40, 33.39, 33.39)], self.changes(self.save("trim.mp3", self.talk[at(3.21):at(36.6)])))
 
+    def test_a_short_clip_is_found_in_the_whole_recording(self):
+        clip = self.save("clip.mp3", self.talk[at(20):at(25)])
+        self.assertChanges([("removed", 0, 20, 0, 0), ("removed", 25, 40, 5, 5)], self.changes(clip))
+
+    def test_a_level_change_over_a_large_part(self):
+        for start in (20, 27):
+            new = self.save("half.mp3", self.talk[:at(start)] + times(self.talk[at(start):], 0.3))
+            found = self.changes(new)
+            self.assertEqual(["quieter"], [c["change"] for c in found], found)
+            self.assertAlmostEqual(-10.5, found[0]["level_db"], delta=1)
+            self.assertAlmostEqual(start, found[0]["old_ms"][0] / 1000, delta=0.5)
+            self.assertAlmostEqual(40, found[0]["old_ms"][1] / 1000, delta=0.5)
+
+    def test_a_compressor_that_favors_one_speaker_isnt_a_change(self):
+        two = self.save("two.wav", self.talk + times(self.other[:at(40)], 0.25))
+        self.assertEqual([], self.changes(self.save("two.mp3", self.talk + times(self.other[:at(40)], 0.25), "-af", "acompressor=threshold=-24dB:ratio=4:attack=5:release=120:makeup=3"), two))
+
     def test_sound_of_a_video(self):
         pictures = ["-f", "lavfi", "-i", "color=s=64x64:r=24:d=40", "-map", "0:a", "-map", "1:v"]
         video = self.save("talk.mp4", self.talk, *pictures)

@@ -88,27 +88,113 @@ fn Tally.join(mut t: Tally, other: Tally) {
 }
 
 // What a re-encode or a remaster did to the whole recording: a level change for each band, and one for each loudness.
-// `near` is the loudest band around each row.
-struct Usual { band: Vec<i64>, floor: i64, near: Vec<i64>, gain: Vec<i64> }
+// `near` is the loudest band around each row, and `other` marks the rows of a long part that got its own level.
+struct Usual { band: Vec<i64>, floor: i64, near: Vec<i64>, gain: Vec<i64>, other: Vec<bool> }
 
 const LOUDNESS: i64 = 6
 
 fn bin(level: i64) -> u64 { std.num.clamp(level / LOUDNESS, 0i64, 49i64).to_u64() }
 
-fn usual_bands(rows: Rows) -> Vec<i64> {
+// The middle level change over the bands that can be heard in one row. None if that's fewer than four.
+fn row_gain(rows: Rows, i: u64, old_floor: i64, new_floor: i64) -> Option<i64> {
+    let sorted: [i64; 16] = [0; 16]
+    let n: u64 = 0
+    for b in 0..BANDS {
+        let o = rows.old[i * BANDS + b].to_i64()
+        let w = rows.new[i * BANDS + b].to_i64()
+        if o <= old_floor || w <= new_floor { continue }
+        let p = n
+        while p > 0 && sorted[p - 1] > w - o {
+            sorted[p] = sorted[p - 1]
+            p -= 1
+        }
+        sorted[p] = w - o
+        n += 1
+    }
+    if n < 4 { .None } else { .Some((sorted[(n - 1) / 2] + sorted[n / 2]) / 2) }
+}
+
+struct Base { band: Vec<i64>, other: Vec<bool> }
+
+fn usual_bands(rows: Rows) -> Base {
     let top_old = videodiff.soundtrack.loud(rows.old).to_i64()
     let top_new = videodiff.soundtrack.loud(rows.new).to_i64()
-    let out: Vec<i64> = []
-    for b in 0..BANDS {
-        let t = Tally.new()
-        for i in 0..rows.at.len() {
+    let gains: Vec<i16> = []
+    let heard: Vec<bool> = []
+    let loudness: Vec<i16> = []
+    let tallies: Vec<Tally> = []
+    for _ in 0..BANDS { tallies.push(Tally.new()) }
+    for i in 0..rows.at.len() {
+        let peak: u8 = 0
+        for b in 0..BANDS { peak = std.num.max(peak, rows.old[i * BANDS + b]) }
+        loudness.push(peak.to_i16())
+        let gain = row_gain(rows, i, top_old - 60, top_new - 80)
+        heard.push(gain.is_some())
+        gains.push((gain ?? 0).to_i16())
+        let .Some(g) = gain else { continue }
+        for b in 0..BANDS {
             let o = rows.old[i * BANDS + b].to_i64()
             let n = rows.new[i * BANDS + b].to_i64()
-            if o > top_old - 60 && n > top_new - 80 { t.add(n - o) }
+            if o > top_old - 60 && n > top_new - 80 { tallies[b].add(n - o - g) }
         }
-        out.push(if t.n < 50 { top_new - top_old } else { t.at(1, 2) })
     }
-    out
+    let steady = average(rows, gains, heard, 20)
+    let all = Tally.new()
+    for i in 0..rows.at.len() { if heard[i] { all.add(steady[i]) } }
+    let (main, second) = two_levels(all, steady, average(rows, loudness, heard, 20), heard)
+    let level = if all.n < 50 { top_new - top_old } else { main }
+    let band: Vec<i64> = []
+    for b in 0..BANDS { band.push(level + (if tallies[b].n < 50 { 0 } else { tallies[b].at(1, 2) })) }
+    let other: Vec<bool> = []
+    for i in 0..rows.at.len() { other.push(second is .Some(s) && heard[i] && size(steady[i] - s) < size(steady[i] - main)) }
+    Base { band: move band, other: move other }
+}
+
+// The usual level change, and a second one if part of the recording clearly got its own. Turning half a recording down
+// gives two separate heaps of values. Automatic leveling gives one wide one, and then there's no second. A compressor can
+// also give two heaps, one for each speaker, but only because one is louder. So both have to turn up at the same loudness.
+fn two_levels(t: Tally, steady: Vec<i64>, loudness: Vec<i64>, heard: Vec<bool>) -> (i64, Option<i64>) {
+    let middle = t.at(1, 2)
+    let main = fullest(t, 0, 0)
+    let second = fullest(t, main, 8)
+    let small = t.near(second)
+    let between: u64 = 0
+    for v in std.num.min(main, second) + 3..std.num.max(main, second) - 2 { between += t.seen[(v + LIMIT).to_u64()].to_u64() }
+    if small * 20 < t.n || (small + t.near(main)) * 4 < t.n * 3 || between * 4 > small { return (middle, .None) }
+    let mains: [u64; 50] = [0; 50]
+    let seconds: [u64; 50] = [0; 50]
+    for i in 0..steady.len() {
+        if !heard[i] { continue }
+        let k = bin(loudness[i])
+        if size(steady[i] - main) <= 2 { mains[k] = mains[k] + 1 }
+        if size(steady[i] - second) <= 2 { seconds[k] = seconds[k] + 1 }
+    }
+    let both: u64 = 0
+    for k in 0..50u64 { both += std.num.min(mains[k], seconds[k]) }
+    if both * 2 < small { return (middle, .None) }
+    (main, .Some(second))
+}
+
+// How many values are within a decibel of `v`.
+fn Tally.near(t: Tally, v: i64) -> u64 {
+    let n: u64 = 0
+    for k in v - 2..=v + 2 { if k >= -LIMIT && k <= LIMIT { n += t.seen[(k + LIMIT).to_u64()].to_u64() } }
+    n
+}
+
+// The value with the most others near it, at least `apart` from `from`.
+fn fullest(t: Tally, from: i64, apart: i64) -> i64 {
+    let best = from
+    let most: u64 = 0
+    for v in -LIMIT..=LIMIT {
+        if size(v - from) < apart { continue }
+        let n = t.near(v)
+        if n > most {
+            most = n
+            best = v
+        }
+    }
+    best
 }
 
 // One moment: how much each band changed beyond the usual, how much all of them did, and how loud it was and is.
@@ -200,7 +286,8 @@ fn loudest_near(rows: Rows, band: Vec<i64>) -> Vec<i64> {
 }
 
 fn usual(rows: Rows) -> Usual {
-    let band = usual_bands(rows)
+    let base = usual_bands(rows)
+    let band = base.band.clone()
     let levels: Vec<u8> = []
     for i in 0..rows.new.len() { levels.push(std.num.max(rows.new[i].to_i64(), std.num.clamp(rows.old[i].to_i64() + band[i % BANDS], 0i64, 255i64)).to_u8()) }
     let floor = std.num.max(videodiff.soundtrack.loud(levels).to_i64() - DEPTH, 0i64)
@@ -211,7 +298,7 @@ fn usual(rows: Rows) -> Usual {
     let every = Tally.new()
     for i in 0..rows.at.len() {
         let m = moment(rows, i, band, floor, near[i])
-        if m.was <= floor + 10 { continue }
+        if m.was <= floor + 10 || base.other[i] { continue }
         tallies[bin(m.was)].add(m.gain)
         every.add(m.gain)
     }
@@ -228,17 +315,16 @@ fn usual(rows: Rows) -> Usual {
         }
         gain.push(if t.n < 500 { if every.n == 0 { 0 } else { every.at(1, 2) } } else { t.at(1, 2) })
     }
-    Usual { band: move band, floor: floor, near: move near, gain: move gain }
+    Usual { band: move band, floor: floor, near: move near, gain: move gain, other: base.other.clone() }
 }
 
-// The average level change around each row, over the moments where there's something to hear.
-fn average_gain(rows: Rows, s: Scores, reach: u64) -> Vec<i64> {
+// The average of `values` around each row, over the rows that are `on`. 0 where too few are.
+fn average(rows: Rows, values: Vec<i16>, on: Vec<bool>, reach: u64) -> Vec<i64> {
     let sums: Vec<i64> = [0]
     let counts: Vec<i64> = [0]
     for i in 0..rows.at.len() {
-        let on = s.sounding[i]
-        sums.push(sums[i] + (if on { s.gain[i].to_i64() } else { 0 }))
-        counts.push(counts[i] + (if on { 1i64 } else { 0 }))
+        sums.push(sums[i] + (if on[i] { values[i].to_i64() } else { 0 }))
+        counts.push(counts[i] + (if on[i] { 1i64 } else { 0 }))
     }
     let out: Vec<i64> = []
     for i in 0..rows.at.len() {
@@ -264,14 +350,15 @@ const OVER: i64 = 4
 struct Limits { shape: i64, brief: i64, lasting: i64 }
 
 fn find(rows: Rows) -> Result {
-    let s = score(rows, usual(rows))
-    let brief = average_gain(rows, s, 2)
-    let lasting = average_gain(rows, s, 20)
+    let usual = usual(rows)
+    let s = score(rows, usual)
+    let brief = average(rows, s.gain, s.sounding, 2)
+    let lasting = average(rows, s.gain, s.sounding, 20)
     let shapes = Tally.new()
     let briefs = Tally.new()
     let lastings = Tally.new()
     for i in 0..rows.at.len() {
-        if !s.sounding[i] { continue }
+        if !s.sounding[i] || usual.other[i] { continue }
         shapes.add(s.shape[i].to_i64())
         briefs.add(size(brief[i]))
         lastings.add(size(lasting[i]))
@@ -442,7 +529,8 @@ fn end_change(what: What, old: [i16], new: [i16], a0: u64, a1: u64, b0: u64, b1:
 }
 
 pub fn compare(old: [i16], new: [i16]) -> Result {
-    let pieces = videodiff.splice.pieces(old, new, videodiff.soundtrack.stretches(videodiff.soundtrack.Track.new(old), videodiff.soundtrack.Track.new(new)))
+    let (a, b) = videodiff.soundtrack.tracks(old, new)
+    let pieces = videodiff.splice.pieces(old, new, videodiff.soundtrack.stretches(a, b))
     let n = pieces.len()
     if n == 0 {
         return Result { changes: [Change { what: .Changed, old_from: 0, old_to: old.len(), new_from: 0, new_to: new.len(), slack: 0, level: 0, times: 1 }], rough: false }
