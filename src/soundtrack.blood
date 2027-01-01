@@ -1,0 +1,355 @@
+// Lines up two recordings that share most of their sound, even when parts were cut, added, or made louder or quieter.
+namespace videodiff.soundtrack
+
+pub const RATE: u64 = 16000
+// The search looks at one frame every 20 ms.
+pub const HOP: u64 = 320
+const WINDOW: u64 = 1024
+const BANDS: u64 = 12
+
+// The most one pair of frames can count against a match, in half decibels summed over the bands. As with the picture,
+// skipping a frame costs half that, so a replaced stretch is matched and not reported as a cut and an insert.
+const FRAME_MAX: u64 = 144
+const SKIP: i64 = 72
+// The price of each cut or insert. It takes about this many times SKIP of better matching to make one worth it.
+const JUMP: i64 = 2880
+const NEVER: i64 = 1_000_000_000_000_000
+const FAR: u64 = 1_000_000_000_000
+const REMOVED: u32 = 0x8000_0000
+
+// How far below the loudest sound a band still counts, in half decibels.
+const DEPTH: u8 = 100
+
+pub struct Track { frames: u64, shape: Vec<u8> }
+
+// Levels before they're turned into shapes, with the average of each band over the `voiced` frames that aren't quiet.
+struct Levels { frames: u64, bands: Vec<u8>, average: [i64; 12], voiced: u64 }
+
+fn read(pcm: [i16]) -> Levels {
+    let meter = videodiff.spectrum.Meter.new(WINDOW, [6, 13, 19, 27, 36, 47, 63, 83, 109, 144, 192, 256, 352])
+    let levels: Vec<u8> = []
+    let frames = (pcm.len() + HOP - 1) / HOP
+    for f in 0..frames { meter.push(pcm, (f * HOP + HOP / 2).to_i64() - (WINDOW / 2).to_i64(), mut levels) }
+    let top = loud(levels)
+    let floor = if top > DEPTH { top - DEPTH } else { 0 }
+    let sum: [u64; 12] = [0; 12]
+    let n: u64 = 0
+    for f in 0..frames {
+        for b in 0..BANDS { levels[f * BANDS + b] = std.num.max(levels[f * BANDS + b], floor) }
+        if peak(levels[f * BANDS..(f + 1) * BANDS]).to_u64() < floor.to_u64() + DEPTH.to_u64() / 2 { continue }
+        for b in 0..BANDS { sum[b] = sum[b] + levels[f * BANDS + b].to_u64() }
+        n += 1
+    }
+    let average: [i64; 12] = [0; 12]
+    for b in 0..BANDS { average[b] = (sum[b] / std.num.max(n, 1u64)).to_i64() }
+    Levels { frames: frames, bands: move levels, average: average, voiced: n }
+}
+
+// How many frames it takes for averages to say something about the recording and not only about what's in it. One minute.
+const ENOUGH: u64 = 3000
+
+// Keeps only how each frame's bands compare with each other, so a level change doesn't look like different sound. Tone
+// settings are taken out of the new recording by comparing averages, but less so the shorter either recording is.
+pub fn tracks(old: [i16], new: [i16]) -> (Track, Track) {
+    let a = read(old)
+    let b = read(new)
+    let trust = std.num.min(std.num.min(a.voiced, b.voiced), ENOUGH).to_i64()
+    let none: [i64; 12] = [0; 12]
+    let tone: [i64; 12] = [0; 12]
+    for i in 0..BANDS { tone[i] = (b.average[i] - a.average[i]) * trust / ENOUGH.to_i64() }
+    (shape(move a, none), shape(move b, tone))
+}
+
+fn shape(move l: Levels, tone: [i64; 12]) -> Track {
+    let Levels { frames, bands, .. } = move l
+    for f in 0..frames {
+        let all: i64 = 0
+        for b in 0..BANDS { all = all + bands[f * BANDS + b].to_i64() - tone[b] }
+        let middle = all / BANDS.to_i64()
+        for b in 0..BANDS {
+            let at = f * BANDS + b
+            bands[at] = std.num.clamp(bands[at].to_i64() - tone[b] - middle + 128, 0i64, 255i64).to_u8()
+        }
+    }
+    Track { frames: frames, shape: move bands }
+}
+
+fn peak(levels: [u8]) -> u8 {
+    let top: u8 = 0
+    for l in levels { if l > top { top = l } }
+    top
+}
+
+// The level that only one band in twenty goes over.
+pub fn loud(levels: [u8]) -> u8 {
+    let seen: Vec<u64> = Vec.filled(256, 0u64)
+    for l in levels { seen[l.to_u64()] += 1 }
+    let left = levels.len() / 20
+    let at: u64 = 255
+    while at > 0 && seen[at] <= left {
+        left -= seen[at]
+        at -= 1
+    }
+    at.to_u8()
+}
+
+@overflow(wrap)
+fn distance(a: [u8], b: [u8]) -> u64 requires a.len() == b.len() {
+    let sum: u32 = 0
+    for i in 0..a.len() {
+        let d = a[i].to_i32() - b[i].to_i32()
+        sum = sum + (if d < 0 { -d } else { d }).to_u32()
+    }
+    sum.to_u64()
+}
+
+fn frame_cost(old: Track, new: Track, a: u64, b: u64) -> u64 {
+    let d = distance(old.shape[a * BANDS..(a + 1) * BANDS], new.shape[b * BANDS..(b + 1) * BANDS])
+    std.num.min(d, FRAME_MAX)
+}
+
+// Every STEP old frames, a stretch of SPAN frames is checked where it was last found, and if it isn't there, looked up in
+// the whole new recording.
+const STEP: u64 = 20
+const SPAN: u64 = 40
+const KEEP: u64 = 6
+const PROBES: u64 = 5
+// How many frames either side of where a shift was seen it may be used.
+const REACH: u64 = 150
+// An average pair of matching frames costs less than this.
+const GOOD: u64 = 60
+
+fn window_cost(old: Track, new: Track, a: u64, b: i64) -> u64 {
+    let sum: u64 = 0
+    for k in 0..SPAN {
+        let j = b + k.to_i64()
+        sum = sum + (if j < 0 || j.to_u64() >= new.frames { FRAME_MAX } else { frame_cost(old, new, a + k, j.to_u64()) })
+    }
+    sum
+}
+
+// Finds where the old frames from `a` best fit in the new recording.
+fn best_place(old: Track, new: Track, a: u64) -> i64 {
+    let at: [u64; 6] = [0; 6]
+    let cost: [u64; 6] = [FAR; 6]
+    for b in 0..new.frames - SPAN + 1 {
+        let sum: u64 = 0
+        for k in 0..PROBES {
+            let i = (a + k * 9 + 2) * BANDS
+            let j = (b + k * 9 + 2) * BANDS
+            sum = sum + distance(old.shape[i..i + BANDS], new.shape[j..j + BANDS])
+            if sum >= cost[KEEP - 1] { break }
+        }
+        if sum >= cost[KEEP - 1] { continue }
+        // Next to a place that's already kept, only the better of the two stays, so the others can be somewhere else.
+        let p = KEEP - 1
+        for k in 0..KEEP { if cost[k] < FAR && at[k] + 3 >= b { p = k } }
+        if sum >= cost[p] { continue }
+        while p > 0 && cost[p - 1] > sum {
+            cost[p] = cost[p - 1]
+            at[p] = at[p - 1]
+            p = p - 1
+        }
+        cost[p] = sum
+        at[p] = b
+    }
+    let best = FAR
+    let place: i64 = 0
+    for k in 0..KEEP {
+        if cost[k] == FAR { break }
+        for near in 0..5i64 {
+            let b = at[k].to_i64() + near - 2
+            let c = window_cost(old, new, a, b)
+            if c < best {
+                best = c
+                place = b
+            }
+        }
+    }
+    place
+}
+
+// Too little happens in a pause to tell where it belongs.
+fn is_plain(t: Track, a: u64) -> bool {
+    let sum: u64 = 0
+    for k in 1..SPAN { sum = sum + distance(t.shape[(a + k - 1) * BANDS..(a + k) * BANDS], t.shape[(a + k) * BANDS..(a + k + 1) * BANDS]) }
+    sum < SPAN * 24
+}
+
+// New frame minus old frame, and the old frames it's worth trying for. `base` is where its part of the trail starts.
+@derive(Copy)
+struct Shift { by: i64, low: u64, high: u64, base: u64 }
+
+fn see(mut shifts: Vec<Shift>, by: i64, low: u64, high: u64) {
+    let i: u64 = 0
+    while i < shifts.len() && shifts[i].by < by { i += 1 }
+    if i < shifts.len() && shifts[i].by == by {
+        shifts[i].low = std.num.min(shifts[i].low, low)
+        shifts[i].high = std.num.max(shifts[i].high, high)
+        return
+    }
+    shifts.insert(i, Shift { by: by, low: low, high: high, base: 0 }) ?? ()
+}
+
+@derive(Copy)
+struct Sighting { a: u64, by: i64 }
+
+fn sightings(old: Track, new: Track) -> Vec<Sighting> {
+    let out: Vec<Sighting> = []
+    let known: i64 = 0
+    let a: u64 = 0
+    while new.frames >= SPAN && a + SPAN <= old.frames {
+        if !is_plain(old, a) {
+            let here = window_cost(old, new, a, a.to_i64() + known)
+            let best = here
+            let by = known
+            for near in known - 12..=known + 12 {
+                let c = window_cost(old, new, a, a.to_i64() + near)
+                if c < best {
+                    best = c
+                    by = near
+                }
+            }
+            if best > SPAN * GOOD {
+                let place = best_place(old, new, a)
+                let c = window_cost(old, new, a, place)
+                if c < best {
+                    best = c
+                    by = place - a.to_i64()
+                }
+            }
+            if best <= SPAN * GOOD {
+                if best * 5 < here * 4 { known = by }
+                out.push(Sighting { a: a, by: known })
+            }
+        }
+        a += STEP
+    }
+    out
+}
+
+// Every shift between the two recordings worth trying, smallest first.
+fn find_shifts(old: Track, new: Track) -> Vec<Shift> {
+    let out: Vec<Shift> = []
+    see(mut out, 0, 0, old.frames)
+    see(mut out, new.frames.to_i64() - old.frames.to_i64(), 0, old.frames)
+    let seen = sightings(old, new)
+    for i in 0..seen.len() {
+        // A shift may be used from the last place anything was recognized up to the next one.
+        let from = if i > 0 { seen[i - 1].a } else { 0 }
+        let to = if i + 1 < seen.len() { seen[i + 1].a + SPAN } else { old.frames }
+        see(mut out, seen[i].by, if from > REACH { from - REACH } else { 0 }, std.num.min(to + REACH, old.frames))
+    }
+    let base: u64 = 0
+    for s in 0..out.len() {
+        out[s].base = base
+        base = base + out[s].high - out[s].low + 1
+    }
+    out
+}
+
+// `len` frames that line up, from frame `a` of the old recording and `b` of the new one. What lies between two stretches was cut or added.
+@derive(Copy, Eq, Show)
+pub struct Stretch { a: u64, b: u64, len: u64 }
+
+// The cheapest way through both recordings, found the same way as for the picture in align.blood.
+pub fn stretches(old: Track, new: Track) -> Vec<Stretch> {
+    let n = old.frames
+    let m = new.frames
+    let shifts = find_shifts(old, new)
+    let k = shifts.len()
+    let tail = shifts[k - 1]
+    let from: Vec<u32> = Vec.filled(tail.base + tail.high - tail.low + 1, 0u32)
+    let cost: Vec<i64> = Vec.filled(k, NEVER)
+    // For each new frame, the best old frame reached just before it. Taking off the skips already passed makes them comparable.
+    let left: Vec<i64> = Vec.filled(m + 1, NEVER)
+    let left_at: Vec<u32> = Vec.filled(m + 1, 0u32)
+    for i in 0..=n {
+        let here = i.to_i64()
+        let low = NEVER
+        let low_at: u32 = 0
+        for s in 0..k {
+            let shift = shifts[s]
+            if i < shift.low || i > shift.high { continue }
+            let j = here + shift.by
+            if j < 0 || j.to_u64() > m {
+                cost[s] = NEVER
+                continue
+            }
+            let b = j.to_u64()
+            let c = NEVER
+            let why: u32 = 0
+            if i == 0 {
+                if b == 0 { c = 0 }
+            } else if b > 0 && cost[s] < NEVER { c = cost[s] + frame_cost(old, new, i - 1, b - 1).to_i64() }
+            if low < NEVER {
+                let added = low + SKIP * shift.by + JUMP
+                if added < c {
+                    c = added
+                    why = 1 + low_at
+                }
+            }
+            if left[b] < NEVER {
+                let removed = left[b] + SKIP * here + JUMP
+                if removed < c {
+                    c = removed
+                    why = REMOVED | left_at[b]
+                }
+            }
+            cost[s] = c
+            if c == NEVER { continue }
+            from[shift.base + i - shift.low] = why
+            if c - SKIP * shift.by < low {
+                low = c - SKIP * shift.by
+                low_at = s.to_u32()
+            }
+            if c - SKIP * here < left[b] {
+                left[b] = c - SKIP * here
+                left_at[b] = i.to_u32()
+            }
+        }
+    }
+    trace_back(n, m, shifts, from)
+}
+
+fn index_of(shifts: Vec<Shift>, by: i64) -> u64 {
+    let at: u64 = 0
+    for i in 0..shifts.len() { if shifts[i].by == by { at = i } }
+    at
+}
+
+fn trace_back(n: u64, m: u64, shifts: Vec<Shift>, from: Vec<u32>) -> Vec<Stretch> {
+    let i = n
+    let j = m
+    let s = index_of(shifts, j.to_i64() - i.to_i64())
+    let back: Vec<Stretch> = []
+    let joined = false
+    while i > 0 || j > 0 {
+        let why = from[shifts[s].base + i - shifts[s].low]
+        if why == 0 {
+            i -= 1
+            j -= 1
+            if joined {
+                let last = back.len() - 1
+                back[last] = Stretch { a: i, b: j, len: back[last].len + 1 }
+            } else { back.push(Stretch { a: i, b: j, len: 1 }) }
+            joined = true
+        } else {
+            joined = false
+            if why & REMOVED != 0 {
+                i = (why & 0x7fff_ffff).to_u64()
+                s = index_of(shifts, j.to_i64() - i.to_i64())
+            } else {
+                s = (why - 1).to_u64()
+                j = (i.to_i64() + shifts[s].by).to_u64()
+            }
+        }
+    }
+    let out: Vec<Stretch> = []
+    let at = back.len()
+    while at > 0 {
+        at -= 1
+        out.push(back[at])
+    }
+    out
+}

@@ -5,4 +5,4 @@ blood check
 blood lint
 blood test
 blood build -o video-diff
-python3 -m unittest -v test_media
+python3 -m unittest -v test_media test_sound

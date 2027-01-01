@@ -1,10 +1,10 @@
-// Reads a video's frames through ffmpeg, which runs as a separate program.
+// Reads a video's frames, or a recording's sound, through ffmpeg, which runs as a separate program.
 namespace videodiff.video
 
 @derive(Copy, Eq, Show)
 pub struct Info { num: u64, den: u64 }
 
-pub enum Problem { NoTool { name: str }, NoVideo { path: str }, Failed { path: str } }
+pub enum Problem { NoTool { name: str }, NoVideo { path: str }, NoSound { path: str }, Failed { path: str } }
 
 // "file:" stops ffmpeg reading a name as an option or a web address, and the whitelist stops a playlist opening one.
 fn source(path: str) -> str { "file:$path" }
@@ -62,12 +62,34 @@ pub fn probe(path: str) -> Info needs { std.sys.Process } fails { Problem } {
 pub struct Frames { child: std.sys.IoChild, path: str, size: u64, buf: std.bytes.Bytes, at: u64, done: bool }
 
 pub fn open(path: str, info: Info, width: u64, height: u64, format: str, size: u64) -> Frames needs { std.sys.Process } fails { Problem } {
-    let cmd = std.sys.command("ffmpeg")
-    cmd.args = [
-        "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", source(path), "-map", "0:V:0",
+    start(path, size, [
+        "-map", "0:V:0",
         "-vf", "fps=${info.num}/${info.den},scale=$width:$height:flags=bicubic,format=$format", // Without this ffmpeg repeats the first frame when the sound starts before the picture.
-        "-fps_mode", "passthrough", "-f", "rawvideo", "-",
-    ]
+        "-fps_mode", "passthrough", "-f", "rawvideo",
+    ])?
+}
+
+// Checks that there's sound to read.
+pub fn probe_sound(path: str) needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "default=nw=1", source(path)]
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { fail Problem.NoTool { name: "ffprobe" } } }
+    if out.status != .Code(0) { fail Problem.Failed { path: path.clone() } }
+    if !out.stdout.contains("codec_type=audio") { fail Problem.NoSound { path: path.clone() } }
+}
+
+// Opens the first sound track, mixed down to one channel of 16-bit samples. Sound that starts late is padded with silence,
+// so times count from the start of the file.
+pub fn open_sound(path: str, rate: u64, size: u64) -> Frames needs { std.sys.Process } fails { Problem } {
+    start(path, size, ["-map", "0:a:0", "-af", "aresample=$rate:async=1:first_pts=0", "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le"])?
+}
+
+fn start(path: str, size: u64, output: Vec<str>) -> Frames needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", source(path)]
+    for arg in output { cmd.args.push(arg.clone()) }
+    cmd.args.push("-")
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
     }) catch { std.sys.IoError { .. } => { fail Problem.NoTool { name: "ffmpeg" } } }

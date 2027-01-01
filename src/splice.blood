@@ -1,0 +1,206 @@
+// Turns stretches that line up to the nearest frame into pieces that line up to the sample, and finds where each cut is.
+namespace videodiff.splice
+
+const HOP: u64 = videodiff.soundtrack.HOP
+// Every BLOCK samples, a few of the loudest WINDOW samples are matched by their waveform.
+const BLOCK: u64 = 80000
+const PLACES: u64 = 4
+const WINDOW: u64 = 6400
+// How far off, in samples, a stretch can be before that.
+const NEAR: i64 = 800
+// Smaller jumps than this, 10 ms, are taken as drift and not as a cut.
+pub const JUMP: u64 = 160
+// Cut points are placed to the nearest 10 ms.
+const GRAIN: u64 = 160
+
+// Old samples `from` up to `to` match the new ones `shift` later.
+@derive(Copy, Eq, Show)
+pub struct Piece { from: u64, to: u64, shift: i64, slack: u64 }
+
+@derive(Copy)
+struct Fit { shift: i64, like: f32 }
+
+// Compares how the waveforms move and not where they are, because tone settings shift deep sounds in time.
+@overflow(wrap)
+fn product(a: [i16], b: [i16]) -> i64 requires a.len() == b.len() {
+    let sum: i64 = 0
+    for i in 1..a.len() {
+        let x = (a[i].to_i32() - a[i - 1].to_i32()) / 2
+        let y = (b[i].to_i32() - b[i - 1].to_i32()) / 2
+        sum = sum + (x * y).to_i64()
+    }
+    sum
+}
+
+// How alike two waveforms are, from -1 to 1, however loud each one is. 0 if either is silent.
+fn likeness(a: [i16], b: [i16]) -> f32 {
+    let size = std.f32.sqrt(product(a, a).to_f32()) * std.f32.sqrt(product(b, b).to_f32())
+    if size < 1.0f32 { 0.0f32 } else { product(a, b).to_f32() / size }
+}
+
+// The shift within `reach` of `around` that fits best at all of `places` together. A steady voice nearly matches itself one
+// buzz earlier or later, but the next word has another buzz.
+fn best_fit(old: [i16], new: [i16], places: Vec<u64>, around: i64, reach: i64) -> Fit {
+    let best = Fit { shift: around, like: 0.0f32 }
+    for by in around - reach..=around + reach {
+        let sum: f32 = 0.0
+        for at in places {
+            let b = at.to_i64() + by
+            if b < 0 || b.to_u64() + WINDOW > new.len() { continue }
+            sum = sum + likeness(old[at..at + WINDOW], new[b.to_u64()..b.to_u64() + WINDOW])
+        }
+        let like = sum / places.len().to_f32()
+        if like > best.like { best = Fit { shift: by, like: like } }
+    }
+    best
+}
+
+fn loudest(old: [i16], from: u64, to: u64) -> u64 {
+    let at = from
+    let most: i64 = -1
+    let p = from
+    while p + WINDOW <= to {
+        let e = product(old[p..p + WINDOW], old[p..p + WINDOW])
+        if e > most {
+            most = e
+            at = p
+        }
+        p += WINDOW / 2
+    }
+    at
+}
+
+@derive(Copy)
+struct Anchor { first: u64, last: u64, shift: i64, like: f32 }
+
+fn far(a: i64, b: i64) -> bool { (if a > b { a - b } else { b - a }) >= JUMP.to_i64() }
+
+// Exact shifts at places through one stretch.
+fn anchors(old: [i16], new: [i16], from: u64, to: u64, rough: i64) -> Vec<Anchor> {
+    let seen: Vec<Anchor> = []
+    let last = rough
+    // Where a stretch starts and ends is only roughly known, so its edges can hold sound from the other side of a cut.
+    let edge = if to - from > WINDOW * 5 { WINDOW } else { 0 }
+    let p = from + edge
+    while p + WINDOW <= to - edge {
+        let end = if p + BLOCK + BLOCK / 2 > to - edge { to - edge } else { p + BLOCK }
+        let places: Vec<u64> = []
+        let share = std.num.max((end - p) / PLACES, WINDOW)
+        for k in 0..PLACES { if p + (k + 1) * share <= end { places.push(loudest(old, p + k * share, p + (k + 1) * share)) } }
+        let fit = if seen.is_empty() { best_fit(old, new, places, rough, NEAR) } else { best_fit(old, new, places, last, 32) }
+        // Heavy compression makes every place fit less well, so only a drop from the last one means the place was lost.
+        if !seen.is_empty() && fit.like < seen[seen.len() - 1].like - 0.1f32 {
+            let wide = best_fit(old, new, places, rough, NEAR)
+            if wide.like > fit.like + 0.05f32 { fit = wide }
+        }
+        if fit.like > 0.4f32 {
+            last = fit.shift
+            seen.push(Anchor { first: places[0], last: places[places.len() - 1], shift: fit.shift, like: fit.like })
+        }
+        p = end
+    }
+    // One odd place out is a changed sound, not a cut and an insert.
+    let out: Vec<Anchor> = []
+    for i in 0..seen.len() {
+        let here = seen[i]
+        let agrees = seen.len() == 1
+        if i > 0 && !far(here.shift, seen[i - 1].shift) { agrees = true }
+        if i + 1 < seen.len() && !far(here.shift, seen[i + 1].shift) { agrees = true }
+        if agrees || here.like > 0.9f32 { out.push(here) }
+    }
+    out
+}
+
+fn moved(at: u64, by: i64, len: u64) -> u64 { std.num.clamp(at.to_i64() + by, 0i64, len.to_i64()).to_u64() }
+
+@derive(Copy)
+struct Cut { at: u64, slack: u64 }
+
+// Finds the point between `low` and `high` where the match should switch from one shift to the other. For a cut the
+// points are in the new recording, and for an insert in the old one, because that's the side with nothing missing.
+fn place(whole: [i16], other: [i16], low: u64, high: u64, before: i64, after: i64) -> Cut {
+    let sum: f32 = 0.0
+    let costs: Vec<f32> = [0.0f32]
+    let best: u64 = 0
+    let p = low
+    while p + GRAIN <= high {
+        sum = sum + unlike(whole, other, p, before) - unlike(whole, other, p, after)
+        costs.push(sum)
+        if sum < costs[best] { best = costs.len() - 1 }
+        p += GRAIN
+    }
+    let later = best
+    while later + 1 < costs.len() && costs[later + 1] < costs[best] + 1.0f32 { later += 1 }
+    let sooner = best
+    while sooner > 0 && costs[sooner - 1] < costs[best] + 1.0f32 { sooner -= 1 }
+    Cut { at: low + best * GRAIN, slack: std.num.max(later - best, best - sooner) * GRAIN }
+}
+
+fn unlike(whole: [i16], other: [i16], p: u64, by: i64) -> f32 {
+    let q = p.to_i64() + by
+    if q < 0 || q.to_u64() + GRAIN > other.len() { return 1.0f32 }
+    let a = whole[p..p + GRAIN]
+    let b = other[q.to_u64()..q.to_u64() + GRAIN]
+    // Two silences are alike.
+    let quiet = 20_000i64
+    let x = product(a, a)
+    let y = product(b, b)
+    if x < quiet && y < quiet { return 0.0f32 }
+    // Unlike `likeness` this counts a difference in level too, which tells a word's start from its middle.
+    1.0f32 - std.num.max(2.0f32 * product(a, b).to_f32() / (x + y).to_f32(), 0.0f32)
+}
+
+pub fn pieces(old: [i16], new: [i16], stretches: Vec<videodiff.soundtrack.Stretch>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for s in stretches {
+        let from = std.num.min(s.a * HOP, old.len())
+        let to = std.num.min((s.a + s.len) * HOP, old.len())
+        let rough = (s.b.to_i64() - s.a.to_i64()) * HOP.to_i64()
+        let found = anchors(old, new, from, to, rough)
+        if found.is_empty() {
+            // A few frames can't be placed better than this. At either end they're the leftovers of rounding.
+            if to - from >= WINDOW * 2 || stretches.len() == 1 { join(old, new, mut out, from, from, to, rough) }
+            continue
+        }
+        for i in 0..found.len() {
+            // Between two places in one stretch the jump can be anywhere. Between two stretches it's near where they meet.
+            let low = if i == 0 { from } else { found[i - 1].first }
+            join(old, new, mut out, low, found[i].last, to, found[i].shift)
+        }
+    }
+    out
+}
+
+// Adds a piece that is known to match at `sure`, and moves the end of the piece before it to where the match switches.
+fn join(old: [i16], new: [i16], mut out: Vec<Piece>, low: u64, sure: u64, to: u64, shift: i64) {
+    if out.is_empty() {
+        out.push(Piece { from: 0, to: to, shift: shift, slack: 0 })
+        return
+    }
+    let p = out.len() - 1
+    let was = out[p]
+    if was.shift == shift {
+        out[p].to = to
+        return
+    }
+    if !far(was.shift, shift) {
+        let at = (std.num.min(was.to, sure) + sure) / 2
+        out[p].to = at
+        out.push(Piece { from: at, to: to, shift: shift, slack: 0 })
+        return
+    }
+    // From a second before the earliest place the switch can be to a second after the latest one.
+    let start = std.num.max(was.from, if low > videodiff.soundtrack.RATE { std.num.min(low, was.to) - std.num.min(std.num.min(low, was.to), videodiff.soundtrack.RATE) } else { 0 })
+    let stop = std.num.min(sure + videodiff.soundtrack.RATE, to)
+    if shift < was.shift {
+        let a = moved(start, was.shift, new.len())
+        let b = moved(stop, shift, new.len())
+        let cut = place(new, old, a, std.num.max(a, b), -was.shift, -shift)
+        out[p].to = moved(cut.at, -was.shift, old.len())
+        out.push(Piece { from: moved(cut.at, -shift, old.len()), to: to, shift: shift, slack: cut.slack })
+    } else {
+        let cut = place(old, new, start, std.num.max(start, stop), was.shift, shift)
+        out[p].to = cut.at
+        out.push(Piece { from: cut.at, to: to, shift: shift, slack: cut.slack })
+    }
+}

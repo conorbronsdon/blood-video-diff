@@ -1,0 +1,98 @@
+// Measures how loud a short stretch of sound is in each of a few bands of pitch.
+namespace videodiff.spectrum
+
+// Levels are kept in half decibels above -120 dB, so a byte covers everything 16-bit sound can hold.
+const FLOOR_DB: f32 = 120.0
+
+pub struct Meter {
+    size: u64,
+    edges: Vec<u64>, // The first bin of each band, then the end of the last one.
+    window: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    swap: Vec<u32>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    scale: f32,
+}
+
+// `size` is how many samples it looks at, a power of two.
+pub fn Meter.new(size: u64, move edges: Vec<u64>) -> Meter {
+    let m = Meter {
+        size: size, edges: move edges, window: [], cos: [], sin: [], swap: [],
+        re: Vec.filled(size, 0.0f32), im: Vec.filled(size, 0.0f32), scale: 0.0f32,
+    }
+    let sum: f32 = 0.0
+    for i in 0..size {
+        let turn = 6.2831853f32 * i.to_f32() / size.to_f32()
+        let w = 0.5f32 - 0.5f32 * std.f32.cos(turn)
+        m.window.push(w)
+        sum = sum + w
+        if i < size / 2 {
+            m.cos.push(std.f32.cos(turn))
+            m.sin.push(-std.f32.sin(turn))
+        }
+        let back: u64 = 0
+        let bit: u64 = 1
+        while bit < size {
+            back = back * 2 + (if i & bit != 0 { 1u64 } else { 0 })
+            bit = bit * 2
+        }
+        m.swap.push(back.to_u32())
+    }
+    // Makes a full-scale tone come out at about 0 dB.
+    m.scale = 4.0f32 / (sum * sum * 32768.0f32 * 32768.0f32)
+    m
+}
+
+pub fn Meter.bands(m: Meter) -> u64 { m.edges.len() - 1 }
+
+// Adds one level per band to `out`, for the samples from `at`. Anything outside the recording counts as silence.
+pub fn Meter.push(mut m: Meter, pcm: [i16], at: i64, mut out: Vec<u8>) {
+    let inside = at >= 0 && at.to_u64() + m.size <= pcm.len()
+    for i in 0..m.size {
+        let p = at + i.to_i64()
+        let s = if inside || (p >= 0 && p.to_u64() < pcm.len()) { pcm[p.to_u64()].to_f32() } else { 0.0f32 }
+        let to = m.swap[i].to_u64()
+        m.re[to] = s * m.window[i]
+        m.im[to] = 0.0f32
+    }
+    transform(mut m.re, mut m.im, m.cos, m.sin)
+    for b in 0..m.edges.len() - 1 {
+        let e: f32 = 0.0
+        for k in m.edges[b]..m.edges[b + 1] { e = e + m.re[k] * m.re[k] + m.im[k] * m.im[k] }
+        out.push(level(e * m.scale))
+    }
+}
+
+fn level(power: f32) -> u8 {
+    if power < 0.000000000001f32 { return 0 }
+    let half = (4.3429448f32 * std.f32.ln(power) + FLOOR_DB) * 2.0f32
+    if half <= 0.0f32 { 0 } else if half >= 255.0f32 { 255 } else { half.to_u8() }
+}
+
+// A fast Fourier transform in place, on input that is already in bit-reversed order.
+fn transform(mut re: [f32], mut im: [f32], cos: [f32], sin: [f32]) requires re.len() == im.len() {
+    let n = re.len()
+    let half: u64 = 1
+    while half < n {
+        let step = n / (half * 2)
+        let from: u64 = 0
+        while from < n {
+            for k in 0..half {
+                let c = cos[k * step]
+                let s = sin[k * step]
+                let i = from + k
+                let j = i + half
+                let x = re[j] * c - im[j] * s
+                let y = re[j] * s + im[j] * c
+                re[j] = re[i] - x
+                im[j] = im[i] - y
+                re[i] = re[i] + x
+                im[i] = im[i] + y
+            }
+            from = from + half * 2
+        }
+        half = half * 2
+    }
+}
