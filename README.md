@@ -49,7 +49,7 @@ It runs on your computer and sends nothing anywhere.
 
 `--json` prints one JSON object with frame numbers, times and the changed area as percentages of the picture. Frames count from 0, and each range includes its first frame but not its last. The exit status is 0 for no changes found, 1 for changes and 2 for an error. If FFmpeg says a file is damaged, you still get the list, with a warning and exit status 2.
 
-With `--sound`, times are in milliseconds (`old_ms`, `new_ms`) in place of frame numbers, `level_db` says how much louder or quieter a part got, and `times` is how many changes one line covers.
+With `--sound`, times are in milliseconds (`old_ms`, `new_ms`) in place of frame numbers, `level_db` says how much louder or quieter a part got, and `times` is how many changes one line covers. `only_bigger_changes` is true when it couldn't look closely, and then the exit status is 1 even if the list is empty.
 
 ## What it can miss
 
@@ -68,7 +68,7 @@ With `--sound`:
 - **Anything done to the whole file.** An overall change in loudness, tone or compression isn't listed.
 - **Left and right.** Both channels are mixed into one first, so a change in only one of them is fainter, and a swap isn't seen.
 - **High pitches.** Nothing above about 6 kHz is compared, because small files often drop it.
-- **Automatic loudness tools.** Ones that keep turning the level up and down can add false "louder" and "quieter" lines, or raise the limit so small changes are missed. When a tool like that changed the whole file, it says so, and an empty list reads "no big changes found" with exit status 0. A different recording is still listed as changed, with exit status 1.
+- **Automatic loudness tools.** Ones that keep turning the level up and down can add false "louder" and "quieter" lines, or raise the limit so small changes are missed. When a tool like that changed the whole file, it says so, and an empty list reads "no big changes found" with exit status 1, because it couldn't look closely.
 - **Changed speed or pitch.** A version that was sped up, slowed down or retuned won't line up.
 - **Exact cut points in pauses.** One stretch of quiet is like another, so the report says how far off a cut could be.
 
@@ -125,12 +125,12 @@ These results are from 39 pairs, 6 hours in all, made after the code was final. 
 - **Lines at nothing:** none in those pairs. In 24 more pairs with no edits there were 7, all from automatic loudness tools.
 - **Level changes** are the weak spot. Of the 18 missed, 15 were in files that also went through a compressor, which evens out level changes. Most of those with another name were listed as "changed".
 - **Missed sounds:** eight of the ten were low knocks. All were at least 8 dB quieter than the voice at that moment. While setting the limits we also saw it miss one only 2 dB quieter.
-- **What counts as correct:** a cut or insert has to have the right length to 0.1 seconds. For the rest, a line with the right name has to overlap the edit. In the 36 shorter pairs, 12 of those lines covered less than half of it, mostly for added sounds.
+- **What counts as correct:** a cut or insert has to have the right length to 0.1 seconds. For the rest, a line with the right name has to overlap the edit. For 14 of the 384 correct ones it covered less than half of the edit, mostly for added sounds. Four had more than one line.
 - **Edits that aren't a round length:** 12 of the pairs had 12 to 20 edits each, starting and ending on video frames at 24, 25, 29.97 or 30 frames per second. No false lines built up after them.
 
 On the 25 edited pairs used to set the limits, 183 of 191 edits were listed correctly, with no lines at nothing. On the 24 unedited ones there were 26, all in two files from automatic loudness tools.
 
-Hour-long pairs took just over a minute on 2 cores of a busy computer and 276 MB of memory, not counting FFmpeg's own. Longer recordings need more, because both are held in memory. `eval_sound.py` makes recordings like these and repeats the test. It needs an FFmpeg with the flite voices.
+Hour-long pairs took just over a minute on 2 cores of a busy computer and 276 MB of memory, not counting FFmpeg's own. Longer recordings need more, because both are held in memory: a three-hour pair took 844 MB. Two hour-long recordings with nothing in common took two and a half minutes. `eval_sound.py` makes recordings like these and repeats the test. It needs an FFmpeg with the flite voices.
 
 ## Check a change
 

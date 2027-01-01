@@ -73,7 +73,7 @@ class Sound(unittest.TestCase):
         out = self.run_diff(old or self.old, new, "--json")
         self.assertIn(out.returncode, (0, 1), out.stderr)
         report = json.loads(out.stdout)
-        self.assertEqual(out.returncode, 1 if report["changes"] else 0)
+        self.assertEqual(out.returncode, 1 if report["changes"] or report["only_bigger_changes"] else 0)
         self.assertEqual("sound", report["compared"])
         return report["changes"]
 
@@ -189,6 +189,14 @@ class Sound(unittest.TestCase):
     def test_a_compressor_that_favors_one_speaker_isnt_a_change(self):
         two = self.save("two.wav", self.talk + times(self.other[:at(40)], 0.25))
         self.assertEqual([], self.changes(self.save("two.mp3", self.talk + times(self.other[:at(40)], 0.25), "-af", "acompressor=threshold=-24dB:ratio=4:attack=5:release=120:makeup=3"), two))
+
+    def test_not_looking_closely_isnt_a_clean_result(self):
+        two = self.talk + times(self.other[:at(40)], 0.3)
+        old = self.save("two.wav", two)
+        new = self.save("leveled.mp3", two, "-af", "acompressor=threshold=-36dB:ratio=4:attack=300:release=3000")
+        out = self.run_diff(old, new)
+        self.assertEqual((1, "no big changes found\n"), (out.returncode, out.stdout))
+        self.assertIn("only bigger changes", out.stderr)
 
     def test_a_click_is_listed(self):
         new, rng, spots = self.talk[:], random.Random(3), (4, 16.1, 28.9)

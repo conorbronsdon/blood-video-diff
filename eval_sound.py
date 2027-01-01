@@ -211,9 +211,10 @@ def edit(rng, old, spare, count, beds=None, fps=None):
 
 def score(edits, changes):
     used = set()
+    answers = {}
     for e in edits:
         size = e["seconds"]
-        e["result"], e["lines"], e["got"] = "missed", 0, []
+        e["result"], e["lines"], e["got"], e["covered"] = "missed", 0, [], 0
         for i, c in enumerate(changes):
             slack = c["slack_ms"] / 1000
             old0, old1 = (v / 1000 for v in c["old_ms"])
@@ -232,8 +233,12 @@ def score(edits, changes):
                 right = new0 < e["new"] + size and new1 > e["new"] and new0 >= e["new"] - 0.5 and new1 <= e["new"] + size + 0.5
             if right and c["change"] == KIND[e["kind"]]:
                 e["result"] = "found"
+                e["covered"] += 1 if e["kind"] in ("cut", "insert") else max(0, min(new1, e["new"] + size) - max(new0, e["new"])) / size
+                answers.setdefault(i, []).append(e)
             elif e["result"] == "missed":
                 e["result"] = "wrong kind"
+    for e in edits:
+        e["shares_line"] = any(len(mine) > 1 and e in mine[1:] for mine in answers.values())
     return [c for i, c in enumerate(changes) if i not in used]
 
 
@@ -328,6 +333,10 @@ def main():
         print(f"  lines for each music swap: {sorted(swaps)}")
     flags = [c["after_edit"] for r in results for c in r["false_flags"]]
     print("  false flags before the first edit, after the first, and so on:", [flags.count(n) for n in range(max((len(r["edits"]) for r in results), default=0) + 1)])
+    # Ways the rule above is generous, so they can be taken into account.
+    found = [e for e in edits if e["result"] == "found"]
+    print(f"  of those found: {sum(e['covered'] < 0.5 for e in found)} have less than half of the edit covered, {sum(e['lines'] > 1 for e in found)} have more than one line,"
+          f" {sum(e['shares_line'] for e in found)} share a line with an earlier edit")
     for low, high in ((0, 0.15), (0.15, 0.5), (0.5, 999)):
         mine = [e["result"] for e in edits if low <= e["seconds"] < high]
         if mine:

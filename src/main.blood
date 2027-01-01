@@ -120,7 +120,7 @@ fn run_sound(old_path: str, new_path: str, json: bool) -> u8 needs { std.sys.Pro
     if found.rough { std.sys.Stdio.eprintln("note: the two files sound different all the way through, so only bigger changes are listed.") }
     for line in damage { std.sys.Stdio.eprintln("video-diff: $line") }
     if !damage.is_empty() { return 2 }
-    if found.changes.is_empty() { 0 } else { 1 }
+    if found.changes.is_empty() && !found.rough { 0 } else { 1 }
 }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { video.Problem, std.sys.IoError } {
