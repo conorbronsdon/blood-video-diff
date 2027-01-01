@@ -183,6 +183,16 @@ class Sound(unittest.TestCase):
         two = self.save("two.wav", self.talk + times(self.other[:at(40)], 0.25))
         self.assertEqual([], self.changes(self.save("two.mp3", self.talk + times(self.other[:at(40)], 0.25), "-af", "acompressor=threshold=-24dB:ratio=4:attack=5:release=120:makeup=3"), two))
 
+    def test_a_click_is_listed(self):
+        new, rng, spots = self.talk[:], random.Random(3), (4, 16.1, 28.9)
+        for i in range(at(0.02)):
+            for spot in spots:
+                new[at(spot) + i] = max(-32768, min(32767, new[at(spot) + i] + rng.randint(-12000, 12000)))
+        found = self.changes(self.save("clicks.mp3", new))
+        self.assertEqual(3, len(found), found)
+        for spot, change in zip(spots, found):
+            self.assertAlmostEqual(spot, change["new_ms"][0] / 1000, delta=0.06)
+
     def test_sound_of_a_video(self):
         pictures = ["-f", "lavfi", "-i", "color=s=64x64:r=24:d=40", "-map", "0:a", "-map", "1:v"]
         video = self.save("talk.mp4", self.talk, *pictures)
@@ -195,6 +205,8 @@ class Sound(unittest.TestCase):
     def test_silence_and_very_short_recordings(self):
         nothing = self.save("nothing.wav", array.array("h", [0] * at(2)))
         self.assertEqual([], self.changes(nothing, nothing))
+        out = self.run_diff(nothing, nothing)
+        self.assertEqual(("no changes found\n", ""), (out.stdout, out.stderr))
         for size in (0.02, 0.3, 1.1):
             with self.subTest(size=size):
                 clip = self.save("clip.wav", self.talk[:at(size)])

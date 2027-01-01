@@ -71,8 +71,9 @@ fn Tally.add(mut t: Tally, v: i64) {
     t.n += 1
 }
 
-// The value that `part` in `whole` of the others are below.
+// The value that `part` in `whole` of the others are below. 0 if there are none.
 fn Tally.at(t: Tally, part: u64, whole: u64) -> i64 {
+    if t.n == 0 { return 0 }
     let k: u64 = 0
     let below = t.seen[0].to_u64()
     while k < 510 && below * whole <= t.n * part {
@@ -346,6 +347,9 @@ const LEAST: u64 = 3
 const CLEAR: u64 = 6
 const OVER: i64 = 4
 
+// Compression can garble a moment this short, and averaging makes any true change longer. 50 ms. Dropouts are still listed.
+const BLIP: u64 = 800
+
 @derive(Copy)
 struct Limits { shape: i64, brief: i64, lasting: i64 }
 
@@ -387,8 +391,11 @@ fn find(rows: Rows) -> Result {
         }
         if open && (i == rows.at.len() || rows.part[i] != rows.part[last] || misses > GAP || i > last + PAUSE) {
             if hits >= CLEAR || hits >= LEAST && most >= OVER {
-                out.push(describe(rows, s, limits, brief, first, last + 1))
-                parts.push(rows.part[first])
+                let found = describe(rows, s, limits, brief, first, last + 1)
+                if found.what == .Muted || found.new_to >= found.new_from + BLIP {
+                    out.push(found)
+                    parts.push(rows.part[first])
+                }
             }
             open = false
         }

@@ -63,7 +63,7 @@ With `--sound`, times are in milliseconds (`old_ms`, `new_ms`) in place of frame
 With `--sound`:
 
 - **Quiet sounds under louder ones.** Low thumps under someone talking are the weak spot. So are changes more than 40 dB below the loudest parts, such as different room noise in a pause.
-- **Very short changes.** The shortest edits we tested were 0.08 seconds. At the very start or end of a file, under 0.06 seconds is never listed.
+- **Very short changes.** Dropouts under 0.05 seconds and clicks under 0.01 seconds often go unlisted. At the very start or end of a file, added or missing sound under 0.06 seconds is never listed, because saving as MP3 or AAC adds about that much.
 - **Small level changes.** Under about 3 dB is never listed, and the smallest we tested was 4 dB.
 - **Anything done to the whole file.** An overall change in loudness, tone or compression isn't listed.
 - **Left and right.** Both channels are mixed into one first, so a change in only one of them is fainter, and a swap isn't seen.
